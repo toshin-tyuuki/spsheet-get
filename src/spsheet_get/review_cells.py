@@ -1,13 +1,24 @@
-"""Human-reviewed selection of values from an explicit Google Sheets range."""
+"""Human-reviewed selection of values from Google Sheets.
+
+A desktop screen on which a person looks at sheet cells and chooses which
+values may be handed to an AI. The person pastes a spreadsheet ID or URL, picks
+a sheet from the list, and clicks or drags cells on a grid. Nothing is saved
+until the person confirms the exact list of values on a final screen.
+"""
 
 from __future__ import annotations
 
 import json
 import math
+import queue
 import re
+import threading
 import tkinter as tk
-from dataclasses import dataclass
-from tkinter import filedialog, ttk
+import tkinter.font as tkfont
+from dataclasses import dataclass, replace
+from datetime import datetime
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
 
 import gspread
 
@@ -20,7 +31,15 @@ FIELDS = (
     "userEnteredValue(stringValue,numberValue,boolValue,formulaValue),"
     "effectiveValue(stringValue,numberValue,boolValue,errorValue(type)),formattedValue))))"
 )
+SHEET_FIELDS = "sheets(properties(title,hidden,sheetType,gridProperties(rowCount,columnCount)))"
 CELL = re.compile(r"^\$?([A-Z]{1,3})\$?([1-9][0-9]*)$")
+MASK_LABEL = "〈仮名{}〉"
+SOURCE_LABELS = {
+    "formula": "数式の計算結果",
+    "input": "直接入力",
+    "calculated": "計算結果（配列等）",
+    "blank": "空欄",
+}
 
 
 @dataclass(frozen=True)
@@ -38,7 +57,11 @@ class CellRange:
     @property
     def a1(self) -> str:
         quoted_sheet = self.sheet.replace("'", "''")
-        return f"'{quoted_sheet}'!{cell(self.first_row, self.first_col)}:{cell(self.last_row, self.last_col)}"
+        return f"'{quoted_sheet}'!{self.cells_a1}"
+
+    @property
+    def cells_a1(self) -> str:
+        return f"{cell(self.first_row, self.first_col)}:{cell(self.last_row, self.last_col)}"
 
 
 @dataclass(frozen=True)
@@ -54,6 +77,15 @@ class Candidate:
     @property
     def selectable(self) -> bool:
         return self.value_type in ("string", "number", "boolean")
+
+
+@dataclass(frozen=True)
+class SheetInfo:
+    title: str
+    rows: int = 0
+    cols: int = 0
+    hidden: bool = False
+    has_grid: bool = True
 
 
 def column_number(label: str) -> int:
@@ -73,6 +105,13 @@ def column_label(value: int) -> str:
 
 def cell(row: int, col: int) -> str:
     return f"{column_label(col)}{row}"
+
+
+def split_cell(a1: str) -> tuple[int, int]:
+    match = CELL.fullmatch(a1)
+    if match is None:
+        raise ValueError("A1形式のセルではない")
+    return int(match.group(2)), column_number(match.group(1))
 
 
 def parse_range(value: str) -> CellRange:
@@ -176,15 +215,14 @@ def approved_payload(spreadsheet_id: str, candidates: list[Candidate], selected:
     cells = []
     for candidate, approved in zip(candidates, selected, strict=True):
         if approved and candidate.selectable:
-            item = {
+            cells.append({
                 "sheet": candidate.sheet,
                 "cell": candidate.cell,
                 "source": candidate.source,
                 "value_type": candidate.value_type,
                 "value": candidate.value,
                 "display_value": candidate.display_value,
-            }
-            cells.append(item)
+            })
     return {"spreadsheet_id": spreadsheet_id, "cells": cells}
 
 
@@ -200,322 +238,1046 @@ def fetch_sheet_names(client, spreadsheet_id: str) -> list[str]:
     ]
 
 
+def fetch_sheets(client, spreadsheet_id: str) -> list[SheetInfo]:
+    """List sheets in tab order, with the grid size used to pick a first view."""
+    response = client.http_client.fetch_sheet_metadata(spreadsheet_id, params={"fields": SHEET_FIELDS})
+    sheets = []
+    for item in response.get("sheets", []):
+        props = item.get("properties", {})
+        title = props.get("title")
+        if not isinstance(title, str):
+            continue
+        grid = props.get("gridProperties") or {}
+        sheets.append(SheetInfo(
+            title=title,
+            rows=int(grid.get("rowCount", 0)),
+            cols=int(grid.get("columnCount", 0)),
+            hidden=bool(props.get("hidden", False)),
+            has_grid=props.get("sheetType", "GRID") == "GRID" and bool(grid),
+        ))
+    return sheets
+
+
+def extract_spreadsheet_id(text: str) -> str | None:
+    """Accept a bare spreadsheet ID or a spreadsheet URL."""
+    text = text.strip()
+    match = structure.URL_ID.search(text)
+    if match:
+        return match.group(0)
+    return text if structure.ID.fullmatch(text) else None
+
+
+def default_range(sheet: SheetInfo) -> CellRange:
+    """First screen of a sheet: up to 10 columns, as many top rows as fit in the cell limit."""
+    cols = max(1, min(sheet.cols or 10, 10))
+    rows = max(1, min(sheet.rows or MAX_CELLS, MAX_CELLS // cols))
+    return CellRange(sheet.title, 1, 1, rows, cols)
+
+
+def header_range(sheet: SheetInfo) -> CellRange:
+    """The first row, as wide as the cell limit allows."""
+    return CellRange(sheet.title, 1, 1, 1, max(1, min(sheet.cols or 26, MAX_CELLS)))
+
+
+def page_range(requested: CellRange, direction: int, sheet: SheetInfo | None) -> CellRange | None:
+    """The neighbouring block of rows with the same height, or None at the sheet edge."""
+    height = requested.last_row - requested.first_row + 1
+    first = max(1, requested.first_row + direction * height)
+    if first == requested.first_row:
+        return None
+    if sheet is not None and sheet.rows and first > sheet.rows:
+        return None
+    last = first + height - 1
+    if sheet is not None and sheet.rows:
+        last = min(last, sheet.rows)
+    return CellRange(requested.sheet, first, requested.first_col, last, requested.last_col)
+
+
+def describe_error(exc: Exception) -> str:
+    """A short, actionable message that never echoes the response body or URL."""
+    if isinstance(exc, FileNotFoundError):
+        return "サービスアカウントの鍵ファイルが見つからない．README の認証手順を確認する"
+    status = structure.grid_error_status(exc)
+    if status == 403:
+        return "アクセスが拒否された．サービスアカウントへの閲覧者共有と Sheets API の有効化を確認する"
+    if status == 404:
+        return "スプレッドシートが見つからない．IDまたはURLを確認する"
+    if status == 429:
+        return "リクエストが多すぎる．少し待ってから再試行する"
+    if structure.is_grid_timeout(exc):
+        return "通信がタイムアウトした．再試行する"
+    if isinstance(status, int) and not isinstance(status, bool) and 500 <= status <= 599:
+        return f"Google側のエラー（HTTP {status}）．時間をおいて再試行する"
+    return f"読み込めなかった（{type(exc).__name__}）"
+
+
+def one_line(text: str, limit: int) -> str:
+    flat = re.sub(r"[\r\n\t]+", " ", str(text))
+    return flat if len(flat) <= limit else flat[: limit - 1] + "…"
+
+
+def stored_text(candidate: Candidate) -> str:
+    if not candidate.selectable:
+        return "—"
+    return json.dumps(candidate.value, ensure_ascii=False, allow_nan=False)
+
+
 def candidate_details(candidate: Candidate) -> str:
-    source = {
-        "formula": "数式の計算結果",
-        "input": "直接入力",
-        "calculated": "計算結果（配列等）",
-        "blank": "空欄",
-    }[candidate.source]
-    stored = json.dumps(candidate.value, ensure_ascii=False, allow_nan=False) if candidate.selectable else "—"
     lines = [
         f"セル: {candidate.sheet}!{candidate.cell}",
-        f"種類: {source} / {candidate.value_type}",
+        f"種類: {SOURCE_LABELS[candidate.source]} / {candidate.value_type}",
         f"表示値: {candidate.display_value}",
-        f"保存値: {stored}",
+        f"保存値: {stored_text(candidate)}",
     ]
     if candidate.error_type is not None:
         lines.append(f"エラー種別: {candidate.error_type}")
     return "\n".join(lines)
 
 
-class CellReview:
-    def __init__(self, root: tk.Tk):
-        self.root = root
-        root.title("スプレッドシートのセル確認")
-        root.geometry("1100x720")
-        root.minsize(760, 480)
-        self.spreadsheet_id = tk.StringVar()
-        self.a1_range = tk.StringVar(value="A1:D10")
-        self.status = tk.StringVar(value="スプレッドシートIDを入力し，シート一覧を読み込む")
-        self.candidates: list[Candidate] = []
-        self.selections: list[bool] = []
-        self.requested_ranges: list[CellRange] = []
-        self.sheet_names: list[str] = []
-        self.client = None
-        self.sheets_spreadsheet_id: str | None = None
-        self.loaded_spreadsheet_id: str | None = None
+class SelectionStore:
+    """What the person has seen (per cell) and what they have chosen to hand over.
 
+    Chosen cells are kept as the snapshot the person saw, so the saved JSON is
+    exactly what was on screen when they clicked. String cells may be chosen
+    "masked": they are saved as a pseudonym such as 〈仮名1〉, the same string
+    always getting the same pseudonym, so joins and comparisons still work.
+    Pseudonyms are one-way: no mapping is stored anywhere.
+    """
+
+    def __init__(self) -> None:
+        self.spreadsheet_id: str | None = None
+        self.sheet_order: list[str] = []
+        self._cells: dict[tuple[str, int, int], Candidate] = {}
+        self._selected: dict[tuple[str, int, int], Candidate] = {}
+        self._masked: set[tuple[str, int, int]] = set()
+
+    def reset(self, spreadsheet_id: str, sheet_titles: list[str]) -> None:
+        self.spreadsheet_id = spreadsheet_id
+        self.sheet_order = list(sheet_titles)
+        self._cells.clear()
+        self._selected.clear()
+        self._masked.clear()
+
+    @staticmethod
+    def key(candidate: Candidate) -> tuple[str, int, int]:
+        row, col = split_cell(candidate.cell)
+        return candidate.sheet, row, col
+
+    def update(self, requested: CellRange, candidates: list[Candidate]) -> int:
+        """Replace what is known about a range; return how many chosen cells no longer match."""
+        inside = [
+            key for key in self._cells
+            if key[0] == requested.sheet
+            and requested.first_row <= key[1] <= requested.last_row
+            and requested.first_col <= key[2] <= requested.last_col
+        ]
+        for key in inside:
+            del self._cells[key]
+        for candidate in candidates:
+            self._cells[self.key(candidate)] = candidate
+        dropped = 0
+        for key in [k for k in self._selected if k in set(inside) | set(map(self.key, candidates))]:
+            old, new = self._selected[key], self._cells.get(key)
+            if new is None or not new.selectable or (new.value_type, new.value) != (old.value_type, old.value):
+                del self._selected[key]
+                self._masked.discard(key)
+                dropped += 1
+        return dropped
+
+    def get(self, sheet: str, row: int, col: int) -> Candidate | None:
+        return self._cells.get((sheet, row, col))
+
+    def is_selected(self, key: tuple[str, int, int]) -> bool:
+        return key in self._selected
+
+    def is_masked(self, key: tuple[str, int, int]) -> bool:
+        return key in self._masked
+
+    def set_selected(self, keys, state: bool, masked: bool = False) -> int:
+        """Choose or release cells. `masked` applies to newly chosen string cells only."""
+        changed = 0
+        for key in keys:
+            candidate = self._cells.get(key)
+            if candidate is None or not candidate.selectable:
+                continue
+            if state and key not in self._selected:
+                self._selected[key] = candidate
+                if masked and candidate.value_type == "string":
+                    self._masked.add(key)
+                changed += 1
+            elif not state and key in self._selected:
+                del self._selected[key]
+                self._masked.discard(key)
+                changed += 1
+        return changed
+
+    def restore(self, key: tuple[str, int, int], selected: bool, masked: bool) -> None:
+        """Put one cell back to an earlier (chosen, masked) state, e.g. when a drag shrinks."""
+        self.set_selected([key], False)
+        if selected:
+            self.set_selected([key], True, masked)
+
+    def clear(self) -> None:
+        self._selected.clear()
+        self._masked.clear()
+
+    @property
+    def count(self) -> int:
+        return len(self._selected)
+
+    @property
+    def masked_count(self) -> int:
+        return len(self._masked)
+
+    def count_for(self, sheet: str) -> int:
+        return sum(1 for key in self._selected if key[0] == sheet)
+
+    @property
+    def sheet_count(self) -> int:
+        return len({key[0] for key in self._selected})
+
+    def selected_keys(self) -> frozenset:
+        return frozenset((key, key in self._masked) for key in self._selected)
+
+    def selected_candidates(self) -> list[Candidate]:
+        """Exactly what would be saved: sheet order, then row, then column, with masking applied."""
+        def order(key):
+            sheet = key[0]
+            index = self.sheet_order.index(sheet) if sheet in self.sheet_order else len(self.sheet_order)
+            return index, key[1], key[2]
+
+        pseudonyms: dict[str, str] = {}
+        result = []
+        for key in sorted(self._selected, key=order):
+            candidate = self._selected[key]
+            if key in self._masked:
+                label = pseudonyms.setdefault(str(candidate.value), MASK_LABEL.format(len(pseudonyms) + 1))
+                candidate = replace(candidate, value=label, display_value=label)
+            result.append(candidate)
+        return result
+
+    def payload(self) -> dict:
+        candidates = self.selected_candidates()
+        return approved_payload(self.spreadsheet_id or "", candidates, [True] * len(candidates))
+
+
+def write_payload(destination: str | Path, payload: dict) -> None:
+    """Write the approved JSON, refusing to overwrite an existing file."""
+    with open(destination, "x", encoding="utf-8", newline="\n") as output:
+        json.dump(payload, output, ensure_ascii=False, indent=2, allow_nan=False)
+        output.write("\n")
+
+
+def follow_up_command(spreadsheet_id: str, saved: Path) -> str:
+    result = saved.with_name(f"structure-{saved.name}")
+    return (
+        f'uv run --locked --no-sync python -P -m spsheet_get.structure {spreadsheet_id} '
+        f'--reviewed-cells "{saved}" > "{result}"'
+    )
+
+
+class ImmediateWorker:
+    """Runs work synchronously. Used by tests, where there is no event loop."""
+
+    def submit(self, work, done) -> None:
+        try:
+            result = work()
+        except Exception as exc:
+            done(None, exc)
+        else:
+            done(result, None)
+
+
+class ThreadWorker:
+    """Runs blocking network calls off the UI thread and delivers results on it."""
+
+    def __init__(self, root: tk.Misc) -> None:
+        self.root = root
+        self.results: queue.Queue = queue.Queue()
+        self.lock = threading.Lock()
+        self.root.after(40, self._poll)
+
+    def submit(self, work, done) -> None:
+        def run():
+            try:
+                with self.lock:
+                    result = work()
+            except Exception as exc:
+                self.results.put((done, None, exc))
+            else:
+                self.results.put((done, result, None))
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _poll(self) -> None:
+        try:
+            while True:
+                done, result, exc = self.results.get_nowait()
+                done(result, exc)
+        except queue.Empty:
+            pass
+        except tk.TclError:
+            return
+        try:
+            self.root.after(40, self._poll)
+        except tk.TclError:
+            pass
+
+
+HEAD_BG, BORDER = "#eceff3", "#c9ced6"
+SELECTED_BG, SELECTED_FG = "#d6e8ff", "#0b3d91"
+DISABLED_BG, DISABLED_FG = "#f4f4f4", "#8a8a8a"
+ERROR_BG, ERROR_FG = "#fdecec", "#a4262c"
+MASKED_BG, MASKED_FG = "#ffefc2", "#7a4b00"
+FOCUS = "#1a73e8"
+
+
+class GridView(ttk.Frame):
+    """A spreadsheet-like grid: click or drag cells, click a header to take a whole row or column."""
+
+    def __init__(self, master, get_cell, is_selected, is_masked, on_toggle, on_restore, on_focus):
+        super().__init__(master)
+        self.get_cell, self.is_selected, self.is_masked = get_cell, is_selected, is_masked
+        self.on_toggle, self.on_restore, self.on_focus = on_toggle, on_restore, on_focus
+        self.font = tkfont.nametofont("TkDefaultFont")
+        self.cell_w = max(96, self.font.measure("0") * 14)
+        self.cell_h = self.font.metrics("linespace") + 10
+        self.head_h = self.cell_h
+        self.head_w = self.font.measure("0") * 4 + 20
+        self.range: CellRange | None = None
+        self.focus_pos: tuple[int, int] | None = None
+        self.anchor: tuple[int, int] | None = None
+        self.paint_state: bool | None = None
+        self.drag_prev: dict[tuple[str, int, int], tuple[bool, bool]] = {}
+
+        self.corner = tk.Canvas(self, height=self.head_h, highlightthickness=0, bg=HEAD_BG)
+        self.cols = tk.Canvas(self, height=self.head_h, highlightthickness=0, bg=HEAD_BG)
+        self.rows = tk.Canvas(self, width=self.head_w, highlightthickness=0, bg=HEAD_BG)
+        self.body = tk.Canvas(self, highlightthickness=1, highlightbackground=BORDER,
+                              highlightcolor=FOCUS, bg="white", takefocus=True)
+        self.vbar = ttk.Scrollbar(self, orient="vertical", command=self.body.yview)
+        self.hbar = ttk.Scrollbar(self, orient="horizontal", command=self.body.xview)
+        self.body.configure(xscrollcommand=self._xscroll, yscrollcommand=self._yscroll)
+        self.corner.grid(row=0, column=0, sticky="nsew")
+        self.cols.grid(row=0, column=1, sticky="ew")
+        self.rows.grid(row=1, column=0, sticky="ns")
+        self.body.grid(row=1, column=1, sticky="nsew")
+        self.vbar.grid(row=1, column=2, sticky="ns")
+        self.hbar.grid(row=2, column=1, sticky="ew")
+        self.columnconfigure(1, weight=1)
+        self.rowconfigure(1, weight=1)
+
+        self.corner.bind("<Button-1>", lambda _e: self._toggle_all(self._all_keys()))
+        self.body.bind("<Button-1>", self._press)
+        self.body.bind("<B1-Motion>", self._motion)
+        self.body.bind("<ButtonRelease-1>", self._release)
+        self.body.bind("<Motion>", self._hover)
+        for name, step in (("Left", (0, -1)), ("Right", (0, 1)), ("Up", (-1, 0)), ("Down", (1, 0))):
+            self.body.bind(f"<{name}>", lambda _e, s=step: self._move(*s))
+        self.body.bind("<space>", lambda _e: self.toggle_focused() or "break")
+        self.body.bind("<Control-a>", lambda _e: self._toggle_all(self._all_keys()) or "break")
+        self.body.bind("<MouseWheel>", lambda e: self.body.yview_scroll(-1 if e.delta > 0 else 1, "units"))
+        self.body.bind("<Shift-MouseWheel>", lambda e: self.body.xview_scroll(-1 if e.delta > 0 else 1, "units"))
+        self.body.bind("<Configure>", lambda _e: self.render())
+        self.show_message("スプレッドシートのIDまたはURLを貼り付ける")
+
+    # --- scrolling -------------------------------------------------------
+    def _xscroll(self, first, last):
+        self.hbar.set(first, last)
+        self.cols.xview_moveto(first)
+
+    def _yscroll(self, first, last):
+        self.vbar.set(first, last)
+        self.rows.yview_moveto(first)
+
+    # --- content ---------------------------------------------------------
+    def show_message(self, text: str) -> None:
+        self.range = None
+        self.focus_pos = None
+        for canvas in (self.corner, self.cols, self.rows, self.body):
+            canvas.delete("all")
+        self.corner.configure(width=self.head_w)
+        self.body.configure(scrollregion=(0, 0, 1, 1))
+        self.body.create_text(24, 24, text=text, anchor="nw", fill="#666666", font=self.font, tags="message")
+
+    def set_range(self, requested: CellRange) -> None:
+        self.range = requested
+        self.head_w = self.font.measure("0") * max(2, len(str(requested.last_row))) + 24
+        self.corner.configure(width=self.head_w)
+        self.rows.configure(width=self.head_w)
+        ncols = requested.last_col - requested.first_col + 1
+        nrows = requested.last_row - requested.first_row + 1
+        self.body.configure(scrollregion=(0, 0, ncols * self.cell_w, nrows * self.cell_h))
+        self.cols.configure(scrollregion=(0, 0, ncols * self.cell_w, self.head_h))
+        self.rows.configure(scrollregion=(0, 0, self.head_w, nrows * self.cell_h))
+        self.body.xview_moveto(0)
+        self.body.yview_moveto(0)
+        self.focus_pos = (requested.first_row, requested.first_col)
+        self._draw_headers()
+        self.render()
+
+    def _draw_headers(self) -> None:
+        r = self.range
+        self.corner.delete("all")
+        self.cols.delete("all")
+        self.rows.delete("all")
+        self.corner.create_rectangle(0, 0, self.head_w, self.head_h, fill=HEAD_BG, outline=BORDER)
+        self.corner.create_text(self.head_w / 2, self.head_h / 2, text="全", fill="#555555", font=self.font)
+        for col in range(r.first_col, r.last_col + 1):
+            x = (col - r.first_col) * self.cell_w
+            self.cols.create_rectangle(x, 0, x + self.cell_w, self.head_h, fill=HEAD_BG, outline=BORDER, tags=f"c{col}")
+            self.cols.create_text(x + self.cell_w / 2, self.head_h / 2, text=column_label(col),
+                                  fill="#333333", font=self.font, tags=f"c{col}")
+            self.cols.tag_bind(f"c{col}", "<Button-1>", lambda _e, c=col: self._toggle_all(self._column_keys(c)))
+        for row in range(r.first_row, r.last_row + 1):
+            y = (row - r.first_row) * self.cell_h
+            self.rows.create_rectangle(0, y, self.head_w, y + self.cell_h, fill=HEAD_BG, outline=BORDER, tags=f"r{row}")
+            self.rows.create_text(self.head_w / 2, y + self.cell_h / 2, text=str(row),
+                                  fill="#333333", font=self.font, tags=f"r{row}")
+            self.rows.tag_bind(f"r{row}", "<Button-1>", lambda _e, rw=row: self._toggle_all(self._row_keys(rw)))
+
+    def _fit(self, text: str, width: int) -> str:
+        text = re.sub(r"[\r\n\t]+", " ", text)
+        if self.font.measure(text) <= width:
+            return text
+        low, high = 0, len(text)
+        while low < high:
+            mid = (low + high + 1) // 2
+            if self.font.measure(text[:mid] + "…") <= width:
+                low = mid
+            else:
+                high = mid - 1
+        return text[:low] + "…"
+
+    def render(self) -> None:
+        r = self.range
+        if r is None:
+            return
+        self.body.delete("cell")
+        pad = 6
+        for row in range(r.first_row, r.last_row + 1):
+            for col in range(r.first_col, r.last_col + 1):
+                x = (col - r.first_col) * self.cell_w
+                y = (row - r.first_row) * self.cell_h
+                candidate = self.get_cell(r.sheet, row, col)
+                selected = self.is_selected((r.sheet, row, col))
+                fill, fg, text, anchor = "white", "#222222", "", "w"
+                tx = x + pad
+                if candidate is not None:
+                    text = candidate.display_value
+                    if candidate.value_type == "number":
+                        anchor, tx = "e", x + self.cell_w - pad
+                    if candidate.value_type == "error":
+                        fill, fg, text = ERROR_BG, ERROR_FG, candidate.display_value or "エラー"
+                    elif not candidate.selectable:
+                        fill, fg = DISABLED_BG, DISABLED_FG
+                else:
+                    fill = DISABLED_BG
+                if selected:
+                    masked = self.is_masked((r.sheet, row, col))
+                    fill, fg = (MASKED_BG, MASKED_FG) if masked else (SELECTED_BG, SELECTED_FG)
+                    text = ("◐ " if masked else "✓ ") + text
+                    anchor, tx = "w", x + pad
+                self.body.create_rectangle(x, y, x + self.cell_w, y + self.cell_h, fill=fill, outline=BORDER, tags="cell")
+                if text:
+                    self.body.create_text(tx, y + self.cell_h / 2, text=self._fit(text, self.cell_w - 2 * pad),
+                                          anchor=anchor, fill=fg, font=self.font, tags="cell")
+        if self.focus_pos is not None:
+            frow, fcol = self.focus_pos
+            x = (fcol - r.first_col) * self.cell_w
+            y = (frow - r.first_row) * self.cell_h
+            self.body.create_rectangle(x + 1, y + 1, x + self.cell_w - 1, y + self.cell_h - 1,
+                                       outline=FOCUS, width=2, tags="cell")
+
+    # --- keys of cells that can be chosen ---------------------------------
+    def _selectable(self, row: int, col: int):
+        candidate = self.get_cell(self.range.sheet, row, col)
+        return (self.range.sheet, row, col) if candidate is not None and candidate.selectable else None
+
+    def _keys(self, rows, cols):
+        keys = []
+        for row in rows:
+            for col in cols:
+                key = self._selectable(row, col)
+                if key is not None:
+                    keys.append(key)
+        return keys
+
+    def _all_keys(self):
+        r = self.range
+        return [] if r is None else self._keys(range(r.first_row, r.last_row + 1), range(r.first_col, r.last_col + 1))
+
+    def _column_keys(self, col):
+        r = self.range
+        return self._keys(range(r.first_row, r.last_row + 1), [col])
+
+    def _row_keys(self, row):
+        r = self.range
+        return self._keys([row], range(r.first_col, r.last_col + 1))
+
+    def _toggle_all(self, keys) -> str:
+        if keys:
+            self.on_toggle(keys, not all(self.is_selected(k) for k in keys))
+        return "break"
+
+    def select_visible(self, state: bool) -> None:
+        keys = self._all_keys()
+        if keys:
+            self.on_toggle(keys, state)
+
+    # --- mouse and keyboard ----------------------------------------------
+    def _pos(self, event):
+        r = self.range
+        if r is None:
+            return None
+        col = r.first_col + int(self.body.canvasx(event.x) // self.cell_w)
+        row = r.first_row + int(self.body.canvasy(event.y) // self.cell_h)
+        if not (r.first_row <= row <= r.last_row and r.first_col <= col <= r.last_col):
+            return None
+        return row, col
+
+    def _set_focus(self, pos) -> None:
+        self.focus_pos = pos
+        self.on_focus(self.range.sheet, *pos, self.get_cell(self.range.sheet, *pos))
+
+    def _press(self, event) -> None:
+        self.body.focus_set()
+        pos = self._pos(event)
+        if pos is None:
+            return
+        self.anchor = pos
+        self.drag_prev = {}
+        key = self._selectable(*pos)
+        self.paint_state = None if key is None else not self.is_selected(key)
+        self._set_focus(pos)
+        if self.paint_state is None:
+            self.render()
+        else:
+            self._paint(pos, pos)
+
+    def _motion(self, event) -> None:
+        pos = self._pos(event)
+        if pos is None or self.anchor is None:
+            return
+        if self.paint_state is not None:
+            self._paint(self.anchor, pos)
+        self._set_focus(pos)
+
+    def _release(self, _event) -> None:
+        self.anchor = None
+        self.paint_state = None
+        self.drag_prev = {}
+
+    def _hover(self, event) -> None:
+        if self.anchor is None:
+            pos = self._pos(event)
+            if pos is not None:
+                self.on_focus(self.range.sheet, *pos, self.get_cell(self.range.sheet, *pos))
+
+    def _paint(self, first, last) -> None:
+        rows = range(min(first[0], last[0]), max(first[0], last[0]) + 1)
+        cols = range(min(first[1], last[1]), max(first[1], last[1]) + 1)
+        keys = self._keys(rows, cols)
+        inside = set(keys)
+        for key, (was_selected, was_masked) in list(self.drag_prev.items()):
+            if key not in inside:
+                self.on_restore(key, was_selected, was_masked)
+                del self.drag_prev[key]
+        for key in keys:
+            self.drag_prev.setdefault(key, (self.is_selected(key), self.is_masked(key)))
+        self.on_toggle(keys, bool(self.paint_state))
+
+    def toggle_focused(self) -> bool:
+        if self.range is None or self.focus_pos is None:
+            return False
+        key = self._selectable(*self.focus_pos)
+        if key is not None:
+            self.on_toggle([key], not self.is_selected(key))
+        return True
+
+    def _move(self, d_row: int, d_col: int) -> str:
+        r = self.range
+        if r is None or self.focus_pos is None:
+            return "break"
+        row = min(max(self.focus_pos[0] + d_row, r.first_row), r.last_row)
+        col = min(max(self.focus_pos[1] + d_col, r.first_col), r.last_col)
+        self._set_focus((row, col))
+        self._see(row, col)
+        self.render()
+        return "break"
+
+    def _see(self, row: int, col: int) -> None:
+        r = self.range
+        total_w = (r.last_col - r.first_col + 1) * self.cell_w
+        total_h = (r.last_row - r.first_row + 1) * self.cell_h
+        x0, y0 = (col - r.first_col) * self.cell_w, (row - r.first_row) * self.cell_h
+        left, top = self.body.canvasx(0), self.body.canvasy(0)
+        width, height = self.body.winfo_width(), self.body.winfo_height()
+        if x0 < left:
+            self.body.xview_moveto(x0 / total_w)
+        elif x0 + self.cell_w > left + width:
+            self.body.xview_moveto((x0 + self.cell_w - width) / total_w)
+        if y0 < top:
+            self.body.yview_moveto(y0 / total_h)
+        elif y0 + self.cell_h > top + height:
+            self.body.yview_moveto((y0 + self.cell_h - height) / total_h)
+
+
+class ConfirmDialog(tk.Toplevel):
+    """Final check: the exact values that will be written to the JSON handed to the AI."""
+
+    def __init__(self, parent, candidates: list[Candidate], masked_count: int = 0):
+        super().__init__(parent)
+        self.title("AIへ渡す値の最終確認")
+        self.transient(parent)
+        self.result = False
+        self.candidates = candidates
+        self.geometry("860x560")
+        self.minsize(640, 420)
+
+        frame = ttk.Frame(self, padding=14)
+        frame.pack(fill="both", expand=True)
+        buttons = ttk.Frame(frame)
+        buttons.pack(side="bottom", fill="x", pady=(10, 0))
+        ttk.Button(buttons, text="保存先を選んで保存", command=self._accept).pack(side="right")
+        ttk.Button(buttons, text="戻って選び直す", command=self._cancel).pack(side="right", padx=8)
+        ttk.Label(
+            frame, wraplength=800, justify="left",
+            text=(f"次の {len(candidates)} 件の値が，AIへ渡すJSONに含まれる．ここにない値は含まれない．"
+                  + (f"うち {masked_count} 件は〈仮名n〉に置き換え済みで，元の値は保存されない．" if masked_count else "")
+                  + "内容を確認してから保存する．"),
+        ).pack(side="top", anchor="w", pady=(0, 8))
+        details = ttk.LabelFrame(frame, text="選択行の全文", padding=6)
+        details.pack(side="bottom", fill="x", pady=(8, 0))
+        self.details = tk.Text(details, height=5, wrap="char", state="disabled")
+        self.details.pack(fill="x")
+        table_frame = ttk.Frame(frame)
+        table_frame.pack(side="top", fill="both", expand=True)
+        columns = ("sheet", "cell", "type", "value")
+        self.table = ttk.Treeview(table_frame, columns=columns, show="headings", selectmode="browse")
+        for key, label, width in (("sheet", "シート", 160), ("cell", "セル", 70), ("type", "型", 80), ("value", "保存される値", 480)):
+            self.table.heading(key, text=label)
+            self.table.column(key, width=width, minwidth=60, stretch=key == "value")
+        scrollbar = ttk.Scrollbar(table_frame, orient="vertical", command=self.table.yview)
+        self.table.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+        self.table.pack(side="left", fill="both", expand=True)
+        for index, candidate in enumerate(candidates):
+            self.table.insert("", "end", iid=str(index), values=(
+                candidate.sheet, candidate.cell, candidate.value_type, one_line(stored_text(candidate), 200)))
+        self.table.bind("<<TreeviewSelect>>", self._show_details)
+        self.protocol("WM_DELETE_WINDOW", self._cancel)
+        self.bind("<Escape>", lambda _e: self._cancel())
+        self.grab_set()
+
+    def _show_details(self, _event=None) -> None:
+        selected = self.table.selection()
+        self.details.configure(state="normal")
+        self.details.delete("1.0", "end")
+        if selected:
+            self.details.insert("1.0", candidate_details(self.candidates[int(selected[0])]))
+        self.details.configure(state="disabled")
+
+    def _accept(self) -> None:
+        self.result = True
+        self.destroy()
+
+    def _cancel(self) -> None:
+        self.result = False
+        self.destroy()
+
+    def show(self) -> bool:
+        self.wait_window(self)
+        return self.result
+
+
+class CommandDialog(tk.Toplevel):
+    """After saving: where the file is and the command that merges it into the structure output."""
+
+    def __init__(self, parent, saved: Path, count: int, command: str):
+        super().__init__(parent)
+        self.title("保存した")
+        self.transient(parent)
+        self.geometry("820x260")
+        self.minsize(560, 220)
+        frame = ttk.Frame(self, padding=14)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, wraplength=760, justify="left",
+                  text=f"{count} 件を保存した．\n{saved}\n\n構造出力と合わせるには，プロジェクトのフォルダで次を実行する．").pack(anchor="w")
+        text = tk.Text(frame, height=4, wrap="char")
+        text.insert("1.0", command)
+        text.configure(state="disabled")
+        text.pack(fill="x", pady=8)
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill="x")
+        ttk.Button(buttons, text="閉じる", command=self.destroy).pack(side="right")
+        ttk.Button(buttons, text="コマンドをコピー", command=lambda: self._copy(command)).pack(side="right", padx=8)
+        self.bind("<Escape>", lambda _e: self.destroy())
+
+    def _copy(self, command: str) -> None:
+        self.clipboard_clear()
+        self.clipboard_append(command)
+
+
+class CellReview:
+    def __init__(self, root: tk.Tk, client_factory=None, worker=None):
+        self.root = root
+        self.client_factory = client_factory or (lambda: gspread.service_account(scopes=[structure.READONLY]))
+        self.client = None
+        self.worker = worker or ThreadWorker(root)
+        self.store = SelectionStore()
+        self.sheets: list[SheetInfo] = []
+        self.current: SheetInfo | None = None
+        self.current_range: CellRange | None = None
+        self.request_id = 0
+        self.saved_keys: frozenset = frozenset()
+        self._badges: tuple = ()
+        self.id_text = tk.StringVar()
+        self.range_text = tk.StringVar()
+        self.status = tk.StringVar(value="スプレッドシートのIDまたはURLを貼り付けて Enter を押す")
+        self.count_text = tk.StringVar(value="選択中 0 件")
+        self.mask_mode = tk.BooleanVar(value=False)
+        self.detail_text = tk.StringVar(value="")
+        self._build()
+
+    # --- layout ----------------------------------------------------------
+    def _build(self) -> None:
+        root = self.root
+        root.title("スプレッドシートのセル確認")
+        width = min(1240, max(900, root.winfo_screenwidth() - 80))
+        height = min(780, max(560, root.winfo_screenheight() - 120))
+        root.geometry(f"{width}x{height}")
+        root.minsize(860, 540)
         style = ttk.Style(root)
         if "clam" in style.theme_names():
             style.theme_use("clam")
-        style.configure("Title.TLabel", font=("Segoe UI", 15, "bold"))
         style.configure("Hint.TLabel", foreground="#555555")
-        style.configure("Treeview", rowheight=28)
+        style.configure("Status.TLabel", foreground="#333333")
+        style.configure("Treeview", rowheight=26)
 
-        outer = ttk.Frame(root, padding=18)
+        outer = ttk.Frame(root, padding=(14, 10))
         outer.pack(fill="both", expand=True)
-        ttk.Label(outer, text="確認するセルを選ぶ", style="Title.TLabel").pack(anchor="w")
-        ttk.Label(
-            outer,
-            text="シートと範囲を指定して追加し，必要なセルをまとめて保存する．1範囲は最大200セル．表示した値はこのPCに取得され，選択値はAIへ渡すJSONに含まれる．",
-            style="Hint.TLabel",
-            wraplength=1000,
-        ).pack(anchor="w", pady=(4, 14))
 
-        source = ttk.LabelFrame(outer, text="対象", padding=12)
-        source.pack(fill="x")
-        ttk.Label(source, text="スプレッドシートID").grid(row=0, column=0, sticky="w", padx=(0, 10), pady=4)
-        self.id_entry = ttk.Entry(source, textvariable=self.spreadsheet_id)
-        self.id_entry.grid(row=0, column=1, sticky="ew", pady=4)
-        self.sheets_button = ttk.Button(source, text="シート一覧を読み込む", command=self.load_sheets)
-        self.sheets_button.grid(row=0, column=2, padx=(10, 0), pady=4)
-        ttk.Label(source, text="シート名").grid(row=1, column=0, sticky="w", padx=(0, 10), pady=4)
-        self.sheet_name = tk.StringVar()
-        self.sheet_picker = ttk.Combobox(source, textvariable=self.sheet_name, state="readonly", width=36)
-        self.sheet_picker.grid(row=1, column=1, sticky="w", pady=4)
-        ttk.Label(source, text="セル範囲").grid(row=2, column=0, sticky="w", padx=(0, 10), pady=4)
-        self.range_entry = ttk.Entry(source, textvariable=self.a1_range, width=28)
-        self.range_entry.grid(row=2, column=1, sticky="w", pady=4)
-        ttk.Label(source, text="例: A1:D10", style="Hint.TLabel").grid(row=2, column=2, sticky="w", padx=(10, 0), pady=4)
-        self.preview_button = ttk.Button(source, text="範囲を追加", command=self.preview, state="disabled")
-        self.preview_button.grid(row=0, column=3, rowspan=3, padx=(14, 0), pady=4, sticky="ns")
-        source.columnconfigure(1, weight=1)
+        top = ttk.Frame(outer)
+        top.pack(side="top", fill="x")
+        ttk.Label(top, text="スプレッドシートのIDまたはURL").pack(side="left", padx=(0, 10))
+        self.id_entry = ttk.Entry(top, textvariable=self.id_text)
+        self.id_entry.pack(side="left", fill="x", expand=True)
+        self.load_button = ttk.Button(top, text="読み込む", command=self.on_id_submit)
+        self.load_button.pack(side="left", padx=(10, 0))
+        self.hint = ttk.Label(
+            outer, style="Hint.TLabel", justify="left",
+            text="表示した値はこのPCに取得されるだけで，AIには渡らない．AIへ渡るのは，選んで保存したセルの値だけである．",
+        )
+        self.hint.pack(side="top", fill="x", pady=(6, 8))
+        outer.bind("<Configure>", lambda e: self.hint.configure(wraplength=max(300, e.width - 40)))
 
-        review = ttk.LabelFrame(outer, text="内容の確認", padding=8)
-        review.pack(fill="both", expand=True, pady=(14, 10))
-        controls = ttk.Frame(review)
-        controls.pack(fill="x", pady=(0, 8))
-        ttk.Label(
-            controls,
-            text="左端をクリックして選択する．行・列をまとめて扱う場合は対象範囲を指定する．",
-            style="Hint.TLabel",
-        ).pack(side="left", padx=4)
-        ttk.Button(controls, text="表示中を全選択", command=self.select_all).pack(side="right", padx=(6, 0))
-        ttk.Button(controls, text="全解除", command=self.clear_selection).pack(side="right")
-        columns = ("approve", "sheet", "cell", "source", "type", "display", "stored")
-        self.table = ttk.Treeview(review, columns=columns, show="headings", selectmode="browse")
-        for key, label, width, anchor in (
-            ("approve", "取込", 55, "center"),
-            ("sheet", "シート", 150, "w"),
-            ("cell", "セル", 90, "center"),
-            ("source", "種類", 130, "w"),
-            ("type", "値の型", 90, "center"),
-            ("display", "シート上の表示", 280, "w"),
-            ("stored", "保存される値", 360, "w"),
-        ):
-            self.table.heading(key, text=label)
-            self.table.column(key, width=width, minwidth=55, anchor=anchor, stretch=key in ("display", "stored"))
-        self.table.tag_configure("odd", background="#f5f7fa")
-        self.table.tag_configure("disabled", foreground="#888888")
-        table_frame = ttk.Frame(review)
-        table_frame.pack(fill="both", expand=True)
-        self.table.pack(in_=table_frame, side="left", fill="both", expand=True)
-        scrollbar = ttk.Scrollbar(review, orient="vertical", command=self.table.yview)
-        scrollbar.pack(in_=table_frame, side="right", fill="y")
-        self.table.configure(yscrollcommand=scrollbar.set)
-        self.table.bind("<Button-1>", self.toggle_approval)
-        self.table.bind("<<TreeviewSelect>>", self.show_selected_details)
-        self.table.bind("<space>", self.toggle_focused_approval)
-        self.table.bind("<Return>", self.toggle_focused_approval)
-
-        details = ttk.LabelFrame(outer, text="選択行の全文", padding=8)
-        details.pack(fill="x", pady=(0, 10))
-        self.details_text = tk.Text(details, height=6, wrap="char", state="disabled")
-        details_scrollbar = ttk.Scrollbar(details, orient="vertical", command=self.details_text.yview)
-        self.details_text.configure(yscrollcommand=details_scrollbar.set)
-        self.details_text.pack(side="left", fill="both", expand=True)
-        details_scrollbar.pack(side="right", fill="y")
-
+        # The footer is packed before the body so a short window can never squeeze it out.
         footer = ttk.Frame(outer)
-        footer.pack(fill="x")
-        ttk.Label(footer, textvariable=self.status, wraplength=700).pack(side="left", fill="x", expand=True)
-        self.save_button = ttk.Button(footer, text="選択したセルを保存", command=self.save, state="disabled")
+        footer.pack(side="bottom", fill="x", pady=(8, 0))
+        ttk.Label(footer, textvariable=self.count_text, font=("", 10, "bold")).pack(side="left")
+        self.save_button = ttk.Button(footer, text="保存…", command=self.save, state="disabled")
         self.save_button.pack(side="right")
-        root.protocol("WM_DELETE_WINDOW", root.destroy)
-        self.spreadsheet_id.trace_add("write", self.invalidate_source)
+        ttk.Button(footer, text="選択をすべて解除", command=self.clear_all).pack(side="right", padx=8)
+        ttk.Label(footer, textvariable=self.status, style="Status.TLabel").pack(side="left", padx=(16, 8), fill="x", expand=True)
 
-    def clear_candidates(self):
-        self.candidates = []
-        self.selections = []
-        self.requested_ranges = []
-        for item in self.table.get_children():
-            self.table.delete(item)
-        self.save_button.configure(state="disabled")
-        self.table.selection_remove(self.table.selection())
-        self.table.focus("")
-        self.set_details("")
+        body = ttk.PanedWindow(outer, orient="horizontal")
+        body.pack(side="top", fill="both", expand=True)
+        left = ttk.Frame(body)
+        ttk.Label(left, text="シート").pack(anchor="w", pady=(0, 4))
+        list_frame = ttk.Frame(left)
+        list_frame.pack(fill="both", expand=True)
+        self.sheet_list = tk.Listbox(list_frame, width=26, exportselection=False, activestyle="none",
+                                     borderwidth=1, relief="solid", highlightthickness=0)
+        list_scroll = ttk.Scrollbar(list_frame, orient="vertical", command=self.sheet_list.yview)
+        self.sheet_list.configure(yscrollcommand=list_scroll.set)
+        list_scroll.pack(side="right", fill="y")
+        self.sheet_list.pack(side="left", fill="both", expand=True)
+        self.sheet_list.bind("<<ListboxSelect>>", self.on_sheet_click)
+        body.add(left, weight=0)
 
-    def set_details(self, value: str):
-        self.details_text.configure(state="normal")
-        self.details_text.delete("1.0", "end")
-        self.details_text.insert("1.0", value)
-        self.details_text.configure(state="disabled")
+        right = ttk.Frame(body)
+        bar = ttk.Frame(right)
+        bar.pack(side="top", fill="x", pady=(0, 6))
+        ttk.Label(bar, text="範囲").pack(side="left")
+        self.range_entry = ttk.Entry(bar, textvariable=self.range_text, width=14)
+        self.range_entry.pack(side="left", padx=(6, 4))
+        self.range_entry.bind("<Return>", lambda _e: self.on_range_submit())
+        ttk.Button(bar, text="表示", command=self.on_range_submit).pack(side="left")
+        ttk.Button(bar, text="◀ 前の行", command=lambda: self.page(-1)).pack(side="left", padx=(12, 2))
+        ttk.Button(bar, text="次の行 ▶", command=lambda: self.page(1)).pack(side="left")
+        ttk.Button(bar, text="見出し行", command=self.show_header).pack(side="left", padx=(12, 0))
+        mode = ttk.Frame(right)
+        mode.pack(side="top", fill="x", pady=(0, 6))
+        ttk.Checkbutton(
+            mode, variable=self.mask_mode,
+            text="文字列を仮名にして取り込む（名前・ID用．チェック中に選んだ文字列セルが対象）",
+        ).pack(side="left")
+        ttk.Button(mode, text="表示中を解除", command=lambda: self.grid.select_visible(False)).pack(side="right")
+        ttk.Button(mode, text="表示中を全選択", command=lambda: self.grid.select_visible(True)).pack(side="right", padx=(0, 6))
+        usage = ttk.Label(right, style="Hint.TLabel", justify="left", text=(
+            f"クリック・ドラッグでセルを選ぶ．行番号・列の見出しで行・列ごと選ぶ．矢印キーとスペースでも操作できる．"
+            f"◐ は仮名化して保存するセルで，同じ文字列は同じ〈仮名n〉になる（元の値は保存されない）．"
+            f"空欄とエラーは取り込めない．1回の表示は最大{MAX_CELLS}セル．"
+        ))
+        usage.pack(side="bottom", fill="x", pady=(6, 0))
+        detail = ttk.Label(right, textvariable=self.detail_text, style="Status.TLabel", justify="left")
+        detail.pack(side="bottom", fill="x", pady=(6, 0))
+        right.bind("<Configure>", lambda e: [w.configure(wraplength=max(240, e.width - 12)) for w in (usage, detail)])
+        self.grid = GridView(right, self.store.get, self.store.is_selected, self.store.is_masked,
+                             self.on_toggle, self.on_restore, self.on_focus_cell)
+        self.grid.pack(side="top", fill="both", expand=True)
+        body.add(right, weight=1)
 
-    def show_selected_details(self, _event=None):
-        selected = self.table.selection()
-        self.set_details(candidate_details(self.candidates[int(selected[0])]) if selected else "")
+        self.id_entry.bind("<Return>", lambda _e: self.on_id_submit())
+        self.id_entry.bind("<<Paste>>", lambda _e: self.root.after(60, self.on_id_submit))
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.id_entry.focus_set()
 
-    def toggle_candidate(self, index: int):
-        if not self.candidates[index].selectable:
+    # --- loading ---------------------------------------------------------
+    def _client(self):
+        if self.client is None:
+            self.client = self.client_factory()
+        return self.client
+
+    def _next_request(self) -> int:
+        self.request_id += 1
+        return self.request_id
+
+    def _busy(self, message: str) -> None:
+        self.status.set(message)
+        self.root.configure(cursor="watch")
+
+    def _idle(self, message: str) -> None:
+        self.status.set(message)
+        self.root.configure(cursor="")
+
+    def on_id_submit(self) -> None:
+        text = self.id_text.get()
+        spreadsheet_id = extract_spreadsheet_id(text)
+        if spreadsheet_id is None:
+            if text.strip():
+                self.status.set("IDまたはURLの形式を確認する（URLは /spreadsheets/d/ を含むもの）")
             return
-        self.selections[index] = not self.selections[index]
-        item = str(index)
-        self.table.set(item, "approve", "☑" if self.selections[index] else "☐")
-        self.table.selection_set(item)
-        self.table.focus(item)
-        self.set_details(candidate_details(self.candidates[index]))
-
-    def toggle_focused_approval(self, _event=None):
-        item = self.table.focus()
-        if item:
-            self.toggle_candidate(int(item))
-        return "break"
-
-    def invalidate_source(self, *_args):
-        self.sheets_spreadsheet_id = None
-        self.sheet_names = []
-        self.sheet_picker.configure(values=())
-        self.sheet_name.set("")
-        self.preview_button.configure(state="disabled")
-        self.loaded_spreadsheet_id = None
-        self.clear_candidates()
-        self.status.set("IDが変更されたため，再度シート一覧を読み込む")
-
-    def load_sheets(self):
-        spreadsheet_id = self.spreadsheet_id.get().strip()
-        if not structure.ID.fullmatch(spreadsheet_id):
-            self.status.set("スプレッドシートIDの形式を確認する")
+        if spreadsheet_id == self.store.spreadsheet_id and self.sheets:
+            self.id_text.set(spreadsheet_id)
             return
-        self.sheets_button.configure(state="disabled")
-        self.status.set("シート一覧を読み込み中…")
-        self.root.update_idletasks()
+        if self.store.count and not messagebox.askokcancel(
+            "確認", f"別のスプレッドシートを読み込むと，選択中の {self.store.count} 件は破棄される．続けるか？", parent=self.root,
+        ):
+            return
+        self.id_text.set(spreadsheet_id)
+        token = self._next_request()
+        self._busy("シート一覧を読み込み中…")
+        self.worker.submit(
+            lambda: fetch_sheets(self._client(), spreadsheet_id),
+            lambda result, exc: self._sheets_loaded(token, spreadsheet_id, result, exc),
+        )
+
+    def _sheets_loaded(self, token: int, spreadsheet_id: str, sheets, exc) -> None:
+        if token != self.request_id:
+            return
+        if exc is not None:
+            self._idle(describe_error(exc))
+            return
+        self.store.reset(spreadsheet_id, [sheet.title for sheet in sheets])
+        self.sheets = sheets
+        self.current = None
+        self.current_range = None
+        self.saved_keys = frozenset()
+        self.detail_text.set("")
+        self.grid.show_message("シートを選ぶと，最初の範囲が表示される")
+        self.refresh_sheet_list(force=True)
+        self.refresh_selection()
+        first = next((i for i, sheet in enumerate(sheets) if sheet.has_grid and not sheet.hidden),
+                     next((i for i, sheet in enumerate(sheets) if sheet.has_grid), None))
+        if first is None:
+            self._idle("セルを持つシートがない")
+            return
+        self._idle(f"{len(sheets)} シートを読み込んだ")
+        self.sheet_list.selection_set(first)
+        self.select_sheet(first)
+
+    def on_sheet_click(self, _event=None) -> None:
+        selection = self.sheet_list.curselection()
+        if selection:
+            self.select_sheet(selection[0])
+
+    def select_sheet(self, index: int) -> None:
+        sheet = self.sheets[index]
+        if not sheet.has_grid:
+            self.status.set("このシートはセルを持たない（グラフ等）ため表示できない")
+            self.refresh_sheet_list(force=True)
+            return
+        if self.current is not None and sheet.title == self.current.title:
+            return
+        self.current = sheet
+        self.load_range(default_range(sheet))
+
+    def show_header(self) -> None:
+        if self.current is not None:
+            self.load_range(header_range(self.current))
+
+    def page(self, direction: int) -> None:
+        if self.current_range is None:
+            return
+        target = page_range(self.current_range, direction, self.current)
+        if target is None:
+            self.status.set("これ以上，その方向に行がない")
+            return
+        self.load_range(target)
+
+    def on_range_submit(self) -> None:
+        if self.current is None:
+            self.status.set("先にシートを選ぶ")
+            return
+        text = self.range_text.get().strip()
+        if "!" in text:
+            self.status.set("範囲にはA1形式だけを入力する（例: A1:D10）")
+            return
         try:
-            if self.client is None:
-                self.client = gspread.service_account(scopes=[structure.READONLY])
-            self.sheet_names = fetch_sheet_names(self.client, spreadsheet_id)
-        except Exception as exc:
-            self.sheets_button.configure(state="normal")
-            self.status.set(f"シート一覧を読み込めなかった（{type(exc).__name__}）")
-            return
-        self.sheets_button.configure(state="normal")
-        self.sheets_spreadsheet_id = spreadsheet_id
-        self.sheet_picker.configure(values=self.sheet_names)
-        self.sheet_name.set(self.sheet_names[0] if self.sheet_names else "")
-        self.preview_button.configure(state="normal" if self.sheet_names else "disabled")
-        self.status.set(f"{len(self.sheet_names)} シートを読み込んだ．対象シートと範囲を指定する")
-
-    def requested_range(self) -> CellRange:
-        if self.sheet_name.get() not in self.sheet_names:
-            raise ValueError("シート名を一覧から選択する")
-        if "!" in self.a1_range.get():
-            raise ValueError("セル範囲にはA1形式だけを入力する（例: A1:D10）")
-        sheet = self.sheet_name.get().replace("'", "''")
-        return parse_range(f"'{sheet}'!{self.a1_range.get().strip()}")
-
-    def preview(self):
-        spreadsheet_id = self.spreadsheet_id.get().strip()
-        try:
-            if not structure.ID.fullmatch(spreadsheet_id):
-                raise ValueError("スプレッドシートIDの形式が不正")
-            if spreadsheet_id != self.sheets_spreadsheet_id:
-                raise ValueError("先にこのIDのシート一覧を読み込む")
-            requested = self.requested_range()
-            if any(self.ranges_overlap(requested, previous) for previous in self.requested_ranges):
-                raise ValueError("このシートと範囲は既に追加済み")
+            requested = parse_range(f"'{self.current.title.replace(chr(39), chr(39) * 2)}'!{text}")
         except ValueError as exc:
             self.status.set(str(exc))
             return
+        self.load_range(requested)
 
-        self.preview_button.configure(state="disabled")
-        self.status.set("指定範囲を読み込み中…")
-        self.root.update_idletasks()
-        try:
-            added = fetch_candidates(self.client, spreadsheet_id, requested)
-            self.candidates.extend(added)
-            self.selections.extend(False for _ in added)
-            self.requested_ranges.append(requested)
-            self.loaded_spreadsheet_id = spreadsheet_id
-        except Exception as exc:
-            self.preview_button.configure(state="normal")
-            self.status.set(f"範囲を読み込めなかった（{type(exc).__name__}）")
+    def load_range(self, requested: CellRange) -> None:
+        spreadsheet_id = self.store.spreadsheet_id
+        if spreadsheet_id is None:
             return
-        self.preview_button.configure(state="normal")
-        self.render_candidates(len(self.candidates) - len(added))
-        self.save_button.configure(state="normal" if any(item.selectable for item in self.candidates) else "disabled")
-        self.status.set(f"{len(self.candidates)} セルを表示中（{len(self.requested_ranges)} 範囲）．保存するセルを選ぶ")
-
-    @staticmethod
-    def ranges_overlap(first: CellRange, second: CellRange) -> bool:
-        return (
-            first.sheet == second.sheet
-            and first.first_row <= second.last_row and second.first_row <= first.last_row
-            and first.first_col <= second.last_col and second.first_col <= first.last_col
+        token = self._next_request()
+        self.range_text.set(requested.cells_a1)
+        self._busy(f"{requested.sheet} の {requested.cells_a1} を読み込み中…")
+        self.worker.submit(
+            lambda: fetch_candidates(self._client(), spreadsheet_id, requested),
+            lambda result, exc: self._range_loaded(token, requested, result, exc),
         )
 
-    def select_all(self):
-        for index, candidate in enumerate(self.candidates):
-            if candidate.selectable:
-                self.selections[index] = True
-                self.table.set(str(index), "approve", "☑")
+    def _range_loaded(self, token: int, requested: CellRange, candidates, exc) -> None:
+        if token != self.request_id:
+            return
+        if exc is not None:
+            self._idle(describe_error(exc))
+            return
+        dropped = self.store.update(requested, candidates)
+        self.current_range = requested
+        self.grid.set_range(requested)
+        self.detail_text.set("")
+        self.refresh_selection()
+        message = f"{requested.sheet} の {requested.cells_a1} を表示中"
+        if dropped:
+            message += f"．シート側で値が変わった {dropped} 件の選択を解除した"
+        self._idle(message)
 
-    def clear_selection(self):
-        for index in range(len(self.selections)):
-            self.selections[index] = False
-            self.table.set(str(index), "approve", "☐" if self.candidates[index].selectable else "—")
+    # --- selection -------------------------------------------------------
+    def on_toggle(self, keys, state: bool) -> None:
+        self.store.set_selected(keys, state, masked=self.mask_mode.get())
+        self.refresh_selection()
 
-    def render_candidates(self, start=0):
-        source_labels = {
-            "formula": "数式の計算結果",
-            "input": "直接入力",
-            "calculated": "計算結果（配列等）",
-            "blank": "空欄",
-        }
-        for index in range(start, len(self.candidates)):
-            candidate = self.candidates[index]
-            stored = json.dumps(candidate.value, ensure_ascii=False, allow_nan=False) if candidate.selectable else "—"
-            values = (
-                "☐" if candidate.selectable else "—",
-                candidate.sheet,
-                candidate.cell,
-                source_labels[candidate.source],
-                candidate.value_type if candidate.value_type != "error" else f"エラー: {candidate.error_type}",
-                candidate.display_value,
-                stored,
+    def on_restore(self, key, selected: bool, masked: bool) -> None:
+        self.store.restore(key, selected, masked)
+        self.refresh_selection()
+
+    def on_focus_cell(self, sheet: str, row: int, col: int, candidate: Candidate | None) -> None:
+        name = f"{sheet}!{cell(row, col)}"
+        if candidate is None or candidate.value_type == "blank":
+            self.detail_text.set(f"{name} ｜ 空欄（取り込めない）")
+        elif candidate.value_type == "error":
+            self.detail_text.set(f"{name} ｜ エラー: {candidate.error_type}（取り込めない）")
+        elif not candidate.selectable:
+            self.detail_text.set(f"{name} ｜ 取り込めない値")
+        else:
+            self.detail_text.set(
+                f"{name} ｜ {SOURCE_LABELS[candidate.source]} ｜ {candidate.value_type} ｜ "
+                f"保存値: {one_line(stored_text(candidate), 160)}"
             )
-            tags = ("odd",) if index % 2 else ()
-            if not candidate.selectable:
-                tags = (*tags, "disabled")
-            self.table.insert("", "end", iid=str(index), values=values, tags=tags)
 
-    def toggle_approval(self, event):
-        if self.table.identify_column(event.x) != "#1":
-            return
-        item = self.table.identify_row(event.y)
-        if not item:
-            return
-        self.table.selection_set(item)
-        self.table.focus(item)
-        self.toggle_candidate(int(item))
-        return "break"
+    def refresh_selection(self) -> None:
+        count = self.store.count
+        detail = []
+        if count:
+            detail.append(f"{self.store.sheet_count} シート")
+            if self.store.masked_count:
+                detail.append(f"うち仮名化 {self.store.masked_count}")
+        self.count_text.set(f"選択中 {count} 件" + (f"（{'，'.join(detail)}）" if detail else ""))
+        self.save_button.configure(state="normal" if count else "disabled")
+        self.refresh_sheet_list()
+        self.grid.render()
 
-    def save(self):
-        selected = self.selections
-        if self.loaded_spreadsheet_id is None:
-            self.status.set("先に範囲を表示する")
+    def refresh_sheet_list(self, force: bool = False) -> None:
+        badges = tuple(self.store.count_for(sheet.title) for sheet in self.sheets)
+        if not force and badges == self._badges:
             return
-        if not any(selected):
-            self.status.set("保存するセルを選択する")
-            return
-        destination = filedialog.asksaveasfilename(
+        self._badges = badges
+        self.sheet_list.delete(0, "end")
+        for index, sheet in enumerate(self.sheets):
+            label = sheet.title + ("（非表示）" if sheet.hidden else "") + (f"   ✓{badges[index]}" if badges[index] else "")
+            self.sheet_list.insert("end", label)
+            if not sheet.has_grid:
+                self.sheet_list.itemconfig(index, fg="#999999")
+        if self.current is not None:
+            for index, sheet in enumerate(self.sheets):
+                if sheet.title == self.current.title:
+                    self.sheet_list.selection_set(index)
+                    self.sheet_list.see(index)
+
+    def clear_all(self) -> None:
+        if self.store.count and messagebox.askokcancel(
+            "確認", f"選択中の {self.store.count} 件をすべて解除するか？", parent=self.root,
+        ):
+            self.store.clear()
+            self.refresh_selection()
+
+    # --- saving ----------------------------------------------------------
+    def confirm_values(self, candidates: list[Candidate]) -> bool:
+        return ConfirmDialog(self.root, candidates, self.store.masked_count).show()
+
+    def choose_destination(self) -> str:
+        output = Path.cwd() / "output"
+        try:
+            output.mkdir(exist_ok=True)
+        except OSError:
+            output = Path.cwd()
+        return filedialog.asksaveasfilename(
             parent=self.root,
             title="承認済みセルJSONの保存先",
+            initialdir=str(output),
+            initialfile=f"reviewed-cells-{datetime.now():%Y%m%d-%H%M%S}.json",
             defaultextension=".json",
             filetypes=[("JSON", "*.json")],
         )
+
+    def save(self) -> None:
+        if self.store.spreadsheet_id is None or not self.store.count:
+            self.status.set("保存するセルを選択する")
+            return
+        candidates = self.store.selected_candidates()
+        if not self.confirm_values(candidates):
+            return
+        destination = self.choose_destination()
         if not destination:
             return
-        payload = approved_payload(self.loaded_spreadsheet_id, self.candidates, selected)
+        payload = self.store.payload()
         try:
-            with open(destination, "x", encoding="utf-8", newline="\n") as output:
-                json.dump(payload, output, ensure_ascii=False, indent=2, allow_nan=False)
-                output.write("\n")
+            write_payload(destination, payload)
         except FileExistsError:
-            self.status.set("同名ファイルが既にあるため保存しなかった")
+            self.status.set("同名ファイルが既にあるため保存しなかった．別の名前を使う")
+            return
         except OSError as exc:
             self.status.set(f"保存失敗（{type(exc).__name__}）")
-        else:
-            self.status.set(f"承認した {len(payload['cells'])} 件を保存した")
+            return
+        self.saved_keys = self.store.selected_keys()
+        saved = Path(destination)
+        self.status.set(f"承認した {len(payload['cells'])} 件を保存した: {saved}")
+        CommandDialog(self.root, saved, len(payload["cells"]), follow_up_command(self.store.spreadsheet_id, saved))
+
+    def on_close(self) -> None:
+        if self.store.count and self.store.selected_keys() != self.saved_keys and not messagebox.askokcancel(
+            "確認", f"選択中の {self.store.count} 件はまだ保存されていない．閉じるか？", parent=self.root,
+        ):
+            return
+        self.root.destroy()
 
 
 def main() -> None:
