@@ -11,6 +11,16 @@ from __future__ import annotations
 import re
 
 
+# Google Sheets caps a cell at 50,000 characters, but real formulas are far
+# shorter. Longer input is reported as unparsed rather than analysed.
+MAX_FORMULA_CHARS = 10_000
+# Google Sheets limits sheet names to 100 characters. Bounding the name
+# patterns keeps every regex scan linear: without a bound, each start position
+# can rescan the rest of the formula and the total cost grows quadratically.
+_MAX_SHEET_NAME_CHARS = 100
+_QUOTED_NAME = rf"(?:[^']|''){{1,{_MAX_SHEET_NAME_CHARS}}}"
+_PLAIN_NAME = rf"[^\s'!()+*/=,<>&]{{1,{_MAX_SHEET_NAME_CHARS}}}"
+
 _STRING_RE = re.compile(r'"(?:""|[^"\"])*"')
 _ERROR_RE = re.compile(
     r"#(?:ERROR!|NULL!|DIV/0!|VALUE!|REF!|NAME\?|NUM!|N/A|LOADING\.\.\.)",
@@ -27,6 +37,8 @@ def _scan_formula(formula: str) -> tuple[str, list[str]]:
     Warnings are fixed categories only; formula contents are never copied into
     diagnostics. The returned text preserves offsets for later regex matching.
     """
+    if len(formula) > MAX_FORMULA_CHARS:
+        return "", ["formula_too_long"]
     chars = list(formula)
     warnings: set[str] = set()
     i = 0
@@ -55,7 +67,7 @@ def _scan_formula(formula: str) -> tuple[str, list[str]]:
 
     masked = "".join(chars)
     # Single quotes are only valid as escaped sheet-name delimiters followed by !.
-    quoted_ref = re.compile(r"'(?P<name>(?:[^']|'')+)'!")
+    quoted_ref = re.compile(rf"'(?P<name>{_QUOTED_NAME})'!")
     quoted_spans = [match.span() for match in quoted_ref.finditer(masked)]
     quote_positions = [m.start() for m in re.finditer("'", masked)]
     if len(quote_positions) % 2:
@@ -66,9 +78,12 @@ def _scan_formula(formula: str) -> tuple[str, list[str]]:
             warnings.add("unsupported_reference_syntax")
 
     # A ! must belong to a valid quoted or unquoted sheet qualifier.
-    sheet_prefix = re.compile(r"(?<![A-Za-z0-9_.])(?:'(?P<quoted>(?:[^']|'')+)'|(?P<plain>[^\s'!()+*/=,<>&]+))!")
-    bangs = {m.start() for m in re.finditer("!", masked)
-             if not any(start <= m.start() < end - 1 for start, end in quoted_spans)}
+    sheet_prefix = re.compile(
+        rf"(?<![A-Za-z0-9_.])(?:'(?P<quoted>{_QUOTED_NAME})'|(?P<plain>{_PLAIN_NAME}))!"
+    )
+    # A ! inside a quoted sheet name is part of the name; only the closing one counts.
+    inside_quoted_name = {pos for start, end in quoted_spans for pos in range(start, end - 1)}
+    bangs = {m.start() for m in re.finditer("!", masked) if m.start() not in inside_quoted_name}
     recognized_bangs = {m.end() - 1 for m in sheet_prefix.finditer(masked)}
     if bangs - recognized_bangs:
         warnings.add("unsupported_reference_syntax")
@@ -108,7 +123,7 @@ def _replace_strings(formula: str, replacement) -> str:
     return _STRING_RE.sub(lambda match: replacement(match.group(0)), formula)
 
 
-_SHEET_PREFIX = r"(?:(?:'(?P<quoted>(?:[^']|'')+)'|(?P<plain>[^\s'!()+*/=,<>&]+))!)?"
+_SHEET_PREFIX = rf"(?:(?:'(?P<quoted>{_QUOTED_NAME})'|(?P<plain>{_PLAIN_NAME}))!)?"
 _CELL_RE = re.compile(
     rf"(?<![A-Za-z0-9_.]){_SHEET_PREFIX}"
     r"(?P<col_abs>\$?)(?P<col>[A-Za-z]{1,3})"
@@ -226,7 +241,7 @@ def normalize_formula(formula: str, row: int, col: int) -> str:
 
 
 _SHEET_REF_RE = re.compile(
-    r"(?<![A-Za-z0-9_.])(?:'(?P<quoted>(?:[^']|'')+)'|(?P<plain>[^\s'!()+*/=,<>&]+))!"
+    rf"(?<![A-Za-z0-9_.])(?:'(?P<quoted>{_QUOTED_NAME})'|(?P<plain>{_PLAIN_NAME}))!"
 )
 _FUNCTION_RE = re.compile(r"(?i)\b(?P<name>INDIRECT|OFFSET|IMPORTRANGE)\s*\(")
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{20,}$")
@@ -287,9 +302,20 @@ def dependencies(formula: str) -> dict[str, object]:
         raise TypeError("formula must be a string")
 
     without_strings, warnings = _scan_formula(formula)
+    if "formula_too_long" in warnings:
+        # Nothing was analysed: report it as unparsed, never as "no dependencies".
+        return {
+            "sheets": [],
+            "imports": [],
+            "dynamic": False,
+            "dynamic_references": [],
+            "unresolved_importrange_count": 0,
+            "unparsed": True,
+            "parse_warnings": warnings,
+        }
     # Protect quoted sheet names before stripping error-like text; a legal tab
     # may itself contain strings such as #VALUE! in its title.
-    quoted_ref = re.compile(r"'(?P<name>(?:[^']|'')+)'!")
+    quoted_ref = re.compile(rf"'(?P<name>{_QUOTED_NAME})'!")
     protected_names: list[str] = []
     def hold_quoted(match: re.Match[str]) -> str:
         token = f"\x00Q{len(protected_names)}\x00"
@@ -335,10 +361,3 @@ def dependencies(formula: str) -> dict[str, object]:
         "unparsed": bool(warnings),
         "parse_warnings": warnings,
     }
-
-
-
-
-
-
-

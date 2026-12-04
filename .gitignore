@@ -224,6 +224,9 @@ __marimo__/
 
 # Default output may contain sheet names and formulas
 structure.json
+structure-*.json
+# Human-reviewed cell values saved by review_cells
+reviewed-cells*.json
 
 # Local extraction output and credentials
 output/

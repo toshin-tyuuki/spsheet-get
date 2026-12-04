@@ -1,4 +1,6 @@
+import time
 import unittest
+from unittest import mock
 
 from spsheet_get import formula
 
@@ -85,7 +87,45 @@ class FormulaParserTest(unittest.TestCase):
         self.assertFalse(deps["unparsed"])
 
 
+class FormulaLimitsTest(unittest.TestCase):
+    def test_formula_over_the_length_cap_is_unparsed_not_dependency_free(self):
+        limit = formula.MAX_FORMULA_CHARS
+        within = "=" + "1+" * ((limit - 2) // 2) + "1"
+        self.assertLessEqual(len(within), limit)
+        self.assertFalse(formula.dependencies(within)["unparsed"])
+
+        too_long = within + "+Sheet2!A1" + "+1" * 10
+        self.assertGreater(len(too_long), limit)
+        deps = formula.dependencies(too_long)
+        self.assertTrue(deps["unparsed"])
+        self.assertEqual(deps["parse_warnings"], ["formula_too_long"])
+        self.assertEqual(deps["sheets"], [])
+        self.assertTrue(formula.normalize_formula(too_long, 2, 3).startswith("UNPARSED@R2C3:"))
+        self.assertNotEqual(
+            formula.normalize_formula(too_long, 2, 3), formula.normalize_formula(too_long, 3, 3)
+        )
+
+    def test_sheet_name_length_bound_follows_the_sheets_limit(self):
+        name = "a" * 100
+        for text in (f"={name}!A1", f"='{name}'!A1"):
+            deps = formula.dependencies(text)
+            self.assertEqual(deps["sheets"], [name])
+            self.assertFalse(deps["unparsed"])
+        for text in (f"={name}a!A1", f"='{name}a'!A1"):
+            self.assertTrue(formula.dependencies(text)["unparsed"])
+
+    def test_pathological_formulas_scale_linearly_even_without_the_cap(self):
+        # Before the sheet-name bound, each of these took quadratic time
+        # (tens of seconds at this size). The margin below is intentionally wide.
+        size = 30_000
+        cases = ["=" + "-" * size, "=" + "$" * size, "=" + "A1:" * (size // 3), "=" + "#" * size]
+        with mock.patch.object(formula, "MAX_FORMULA_CHARS", 10**9):
+            for text in cases:
+                start = time.perf_counter()
+                formula.dependencies(text)
+                formula.normalize_formula(text, 1, 1)
+                self.assertLess(time.perf_counter() - start, 3.0, text[:6])
+
+
 if __name__ == "__main__":
     unittest.main()
-
-

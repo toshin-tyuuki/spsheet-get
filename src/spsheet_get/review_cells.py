@@ -184,8 +184,6 @@ def approved_payload(spreadsheet_id: str, candidates: list[Candidate], selected:
                 "value": candidate.value,
                 "display_value": candidate.display_value,
             }
-            if candidate.error_type is not None:
-                item["error_type"] = candidate.error_type
             cells.append(item)
     return {"spreadsheet_id": spreadsheet_id, "cells": cells}
 
@@ -519,6 +517,7 @@ class CellReview:
         else:
             self.status.set(f"承認した {len(payload['cells'])} 件を保存した")
 
+
 def main() -> None:
     root = tk.Tk()
     CellReview(root)
@@ -527,9 +526,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
-
-
-
-
-

@@ -10,8 +10,12 @@ AIによる操作は [AGENTS.md](AGENTS.md) に従う．通常のセル値など
 
 ```powershell
 uv sync --locked
-uv run --locked --no-sync python -m spsheet_get.structure スプレッドシートID > structure.json
+uv run --locked --no-sync python -P -m spsheet_get.structure スプレッドシートID > structure.json
 ```
+
+`-P` は作業ディレクトリを `sys.path` に加えない指定で，作業ディレクトリ内の `gspread.py` などによる依存モジュールの差し替えを防ぐ．付けたまま実行する．
+
+1万文字を超える数式は解析せず，`formula_analysis_issues` に `formula_too_long` として記録する．
 
 失敗時は例外型と取得できたHTTP statusを標準エラーに表示する．レスポンス本文やURLは表示しない．
 
@@ -41,7 +45,7 @@ uv run --locked --no-sync python -m spsheet_get.structure スプレッドシー�
 New-Item -ItemType Directory -Path output -Force | Out-Null
 $OutputPath = "output/structure-with-headers.json"
 if (Test-Path $OutputPath) { throw "出力先が既にあります: $OutputPath" }
-uv run --locked --no-sync python -m spsheet_get.structure "スプレッドシートID" `
+uv run --locked --no-sync python -P -m spsheet_get.structure "スプレッドシートID" `
   --header "'Sheet1'!A1:D1" `
   --header "'別シート'!A1:D1" > $OutputPath
 ```
@@ -53,7 +57,7 @@ uv run --locked --no-sync python -m spsheet_get.structure "スプレッドシー
 見出しを探す場合など，通常のセル値を確認したいときに使う画面である．人が次のコマンドを実行できる．AIに起動を依頼することもできるが，その後の入力・確認・選択・保存は人が行う．
 
 ```powershell
-uv run --locked --no-sync python -m spsheet_get.review_cells
+uv run --locked --no-sync python -P -m spsheet_get.review_cells
 ```
 
 スプレッドシートIDを入力し，シートを選んで範囲（例：`A1:D10`）を追加する．1回の範囲は最大200セルで，複数シート・範囲をまとめて候補にできる．候補を確認して共有するセルを選び，「全選択」「全解除」で選択を調整してから，まとめて1つのJSONに保存する．保存先はGit管理外の `output/` を推奨する．選んだ値は数値・真偽値を含み，選ばなかった値は保存されない．画面を閉じると保存しない．
@@ -61,7 +65,7 @@ uv run --locked --no-sync python -m spsheet_get.review_cells
 承認済みファイルを構造出力に含めるには，次を実行する．AIは人が確認・承認したファイルのみを利用する．同じスプレッドシートIDに対して取り込み，このオプション自体はセル値を追加取得しない．
 
 ```powershell
-uv run --locked --no-sync python -m spsheet_get.structure スプレッドシートID --reviewed-cells output/reviewed-cells.json > output/structure-reviewed.json
+uv run --locked --no-sync python -P -m spsheet_get.structure スプレッドシートID --reviewed-cells output/reviewed-cells.json > output/structure-reviewed.json
 ```
 
 保存先のJSONには選んだセルの値が含まれる．構造出力とともに共有先を確認し，既存ファイルを上書きしない．

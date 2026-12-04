@@ -57,7 +57,7 @@ IDをコピーする．
 New-Item -ItemType Directory -Path output -Force | Out-Null
 $OutputPath = "output/structure.json"
 if (Test-Path $OutputPath) { throw "出力先が既にあります: $OutputPath" }
-uv run --locked --no-sync python -m spsheet_get.structure "ここにスプレッドシートID" > $OutputPath
+uv run --locked --no-sync python -P -m spsheet_get.structure "ここにスプレッドシートID" > $OutputPath
 $LASTEXITCODE
 ```
 
@@ -68,7 +68,7 @@ mkdir -p output
 (
 set -C
 spsheet_output="output/structure.json"
-if uv run --locked --no-sync python -m spsheet_get.structure "ここにスプレッドシートID" > "$spsheet_output"; then
+if uv run --locked --no-sync python -P -m spsheet_get.structure "ここにスプレッドシートID" > "$spsheet_output"; then
   spsheet_exit_code=0
 else
   spsheet_exit_code=$?
@@ -88,7 +88,7 @@ printf '終了コード: %s\n' "$spsheet_exit_code"
 ```powershell
 $OutputPath = "output/structure-with-headers.json"
 if (Test-Path $OutputPath) { throw "出力先が既にあります: $OutputPath" }
-uv run --locked --no-sync python -m spsheet_get.structure "ここにスプレッドシートID" `
+uv run --locked --no-sync python -P -m spsheet_get.structure "ここにスプレッドシートID" `
   --header "'Sheet1'!A1:D1" `
   --header "'別シート'!A1:D1" > $OutputPath
 $LASTEXITCODE
@@ -101,7 +101,7 @@ mkdir -p output
 (
 set -C
 spsheet_output="output/structure-with-headers.json"
-if uv run --locked --no-sync python -m spsheet_get.structure "ここにスプレッドシートID" \
+if uv run --locked --no-sync python -P -m spsheet_get.structure "ここにスプレッドシートID" \
   --header "'Sheet1'!A1:D1" \
   --header "'別シート'!A1:D1" > "$spsheet_output"; then
   spsheet_exit_code=0
@@ -121,7 +121,7 @@ printf '終了コード: %s\n' "$spsheet_exit_code"
 確認画面のコマンド（Windows PowerShell 7）：
 
 ```powershell
-uv run --locked --no-sync python -m spsheet_get.review_cells
+uv run --locked --no-sync python -P -m spsheet_get.review_cells
 ```
 
 macOS・Linuxでも同じコマンドをターミナルで実行する．
@@ -135,7 +135,7 @@ macOS・Linuxでも同じコマンドをターミナルで実行する．
 ```powershell
 $OutputPath = "output/structure-reviewed.json"
 if (Test-Path $OutputPath) { throw "出力先が既にあります: $OutputPath" }
-uv run --locked --no-sync python -m spsheet_get.structure "ここにスプレッドシートID" --reviewed-cells output/reviewed-cells.json > $OutputPath
+uv run --locked --no-sync python -P -m spsheet_get.structure "ここにスプレッドシートID" --reviewed-cells output/reviewed-cells.json > $OutputPath
 $LASTEXITCODE
 ```
 
@@ -146,7 +146,7 @@ mkdir -p output
 (
 set -C
 spsheet_output="output/structure-reviewed.json"
-if uv run --locked --no-sync python -m spsheet_get.structure "ここにスプレッドシートID" \
+if uv run --locked --no-sync python -P -m spsheet_get.structure "ここにスプレッドシートID" \
   --reviewed-cells output/reviewed-cells.json > "$spsheet_output"; then
   spsheet_exit_code=0
 else
