@@ -1,0 +1,19 @@
+{
+  "permissions": {
+    "deny": [
+      "Bash(*--header*)",
+      "Bash(*--follow-id*)",
+      "PowerShell(*--header*)",
+      "PowerShell(*--follow-id*)",
+      "Read(~/.config/gspread/**)",
+      "Read(~/AppData/Roaming/gspread/**)",
+      "Read(**/service_account*.json)",
+      "Read(**/credentials*.json)",
+      "Read(**/authorized_user*.json)",
+      "Read(**/token.json)",
+      "Read(**/*.pem)",
+      "Read(**/*.key)",
+      "Edit(/output/reviewed-cells*.json)"
+    ]
+  }
+}
