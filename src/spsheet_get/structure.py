@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
+import socket
 import sys
 from collections import defaultdict, deque
 from datetime import datetime, timezone
+from pathlib import Path
 
 import gspread
 
@@ -19,6 +22,7 @@ GRID_FIELDS = "sheets(data(startRow,startColumn,rowData(values(userEnteredValue(
 HEADER_FIELDS = "sheets(properties(title),data(startRow,startColumn,rowData(values(userEnteredValue(stringValue),effectiveValue(stringValue)))))"
 ID = re.compile(r"^[a-zA-Z0-9_-]{20,}$")
 URL_ID = re.compile(r"(?<=/spreadsheets/d/)[a-zA-Z0-9_-]{20,}")
+DEFAULT_CHUNK_ROWS = 500
 
 
 def column(index: int) -> str:
@@ -53,13 +57,13 @@ def ranges(cells: list[tuple[int, int]]) -> list[str]:
 
 
 def mask_settings(value, unmask: bool):
-    """Mask entered settings, except formulas; preserve structural fields and formats."""
+    """Mask validation help text while retaining rule values and formulas."""
     if isinstance(value, list):
         return [mask_settings(item, unmask) for item in value]
     if isinstance(value, dict):
         return {
-            key: ("<masked>" if not unmask and key in ("inputMessage", "userEnteredValue")
-                  and isinstance(item, str) and not item.startswith("=") else mask_settings(item, unmask))
+            key: ("<masked>" if not unmask and key == "inputMessage" and isinstance(item, str)
+                  else mask_settings(item, unmask))
             for key, item in value.items()
         }
     return value
@@ -82,6 +86,69 @@ def fetch(client, spreadsheet_id: str, fields: str, a1_range: str | None = None)
     if a1_range is not None:
         params["ranges"] = a1_range
     return client.http_client.fetch_sheet_metadata(spreadsheet_id, params=params)
+
+
+def grid_error_status(exc):
+    response = getattr(exc, "response", None)
+    status = getattr(response, "status_code", None)
+    if status is None:
+        status = getattr(getattr(exc, "resp", None), "status", None)
+    if status is None:
+        status = getattr(exc, "code", None)
+    return status
+
+
+def is_grid_timeout(exc):
+    pending = [exc]
+    seen = set()
+    while pending:
+        item = pending.pop()
+        if id(item) in seen:
+            continue
+        seen.add(id(item))
+        if isinstance(item, (TimeoutError, socket.timeout)) or any(
+            cls.__name__ in {"Timeout", "ReadTimeout", "ConnectTimeout"}
+            for cls in type(item).__mro__
+        ):
+            return True
+        pending.extend(cause for cause in (item.__cause__, item.__context__) if cause is not None)
+    return False
+
+
+def is_splittable_grid_error(exc):
+    return grid_error_status(exc) in (503, 504) or is_grid_timeout(exc)
+
+
+def grid_payloads(client, spreadsheet_id: str, title: str, row_count: int, chunk_rows: int | None):
+    """Read a whole sheet once, splitting only after eligible large-range failures."""
+    if row_count < 1:
+        return
+    escaped_title = title.replace("'", "''")
+
+    def read(first: int, last: int):
+        return fetch(client, spreadsheet_id, GRID_FIELDS, f"'{escaped_title}'!{first}:{last}")
+
+    if chunk_rows is not None:
+        for first in range(1, row_count + 1, chunk_rows):
+            yield read(first, min(first + chunk_rows - 1, row_count))
+        return
+
+    try:
+        yield read(1, row_count)
+        return
+    except Exception as exc:
+        if not is_splittable_grid_error(exc) or row_count <= DEFAULT_CHUNK_ROWS:
+            raise
+        if grid_error_status(exc) == 503:
+            try:
+                yield read(1, row_count)
+                return
+            except Exception as retry_exc:
+                if not is_splittable_grid_error(retry_exc):
+                    raise
+
+    for first in range(1, row_count + 1, DEFAULT_CHUNK_ROWS):
+        yield read(first, min(first + DEFAULT_CHUNK_ROWS - 1, row_count))
 
 
 def formula_groups(sheet, rows):
@@ -136,10 +203,10 @@ def inspect_one(client, spreadsheet_id, args):
 
         for i, rule in enumerate(info.get("conditionalFormats", [])):
             record_setting_deps(rule, {"conditional_format_index": i})
-        title = props["title"].replace("'", "''")
-        for first in range(1, grid.get("rowCount", 0) + 1, args.chunk_rows):
-            last = min(first + args.chunk_rows - 1, grid["rowCount"])
-            payload = fetch(client, spreadsheet_id, GRID_FIELDS, f"'{title}'!{first}:{last}")
+        title = props["title"]
+        for payload in grid_payloads(
+            client, spreadsheet_id, title, grid.get("rowCount", 0), args.chunk_rows
+        ):
             for block_sheet in payload.get("sheets", []):
                 for block in block_sheet.get("data", []):
                     row0 = block.get("startRow", 0)
@@ -210,6 +277,68 @@ def mask_ids(result):
     return replace(result)
 
 
+def load_reviewed_cells(path, spreadsheet_id: str):
+    """Load human-reviewed cell records without making any Sheets API calls."""
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"), parse_constant=reject_json_constant)
+    except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as exc:
+        raise ValueError("reviewed-cells file is not valid UTF-8 JSON") from exc
+    if (not isinstance(document, dict) or set(document) != {"spreadsheet_id", "cells"}
+            or document["spreadsheet_id"] != spreadsheet_id
+            or not isinstance(document["spreadsheet_id"], str)
+            or not ID.fullmatch(document["spreadsheet_id"])
+            or not isinstance(document["cells"], list)):
+        raise ValueError("reviewed-cells document has an invalid shape or spreadsheet ID")
+
+    records = []
+    seen = set()
+    required = {"sheet", "cell", "source", "value_type", "value", "display_value"}
+    for item in document["cells"]:
+        if not isinstance(item, dict) or item.keys() != required:
+            raise ValueError("reviewed-cells record has an invalid shape")
+        sheet, address = item["sheet"], item["cell"]
+        if not isinstance(sheet, str) or not sheet.strip() or not isinstance(address, str):
+            raise ValueError("reviewed-cells record has an invalid sheet or cell")
+        match = re.fullmatch(r"([A-Z]{1,3})([1-9][0-9]*)", address)
+        if not match or column_number(match.group(1)) > 18278 or int(match.group(2)) > 10_000_000:
+            raise ValueError("reviewed-cells record has an invalid A1 cell reference")
+        key = (sheet, address)
+        if key in seen:
+            raise ValueError("reviewed-cells document contains duplicate cells")
+        seen.add(key)
+
+        source, value_type, value = item["source"], item["value_type"], item["value"]
+        if (not isinstance(source, str) or source not in {"formula", "input", "calculated"}
+                or not isinstance(value_type, str)
+                or value_type not in {"string", "number", "boolean"}
+                or not isinstance(item["display_value"], str)):
+            raise ValueError("reviewed-cells record has an invalid source or value type")
+        if value_type == "string":
+            valid_value = isinstance(value, str)
+        elif value_type == "number":
+            valid_value = (
+                isinstance(value, (int, float)) and not isinstance(value, bool)
+                and (not isinstance(value, float) or math.isfinite(value))
+            )
+        else:
+            valid_value = isinstance(value, bool)
+        if not valid_value:
+            raise ValueError("reviewed-cells value does not match its declared type")
+        records.append(item)
+    return records
+
+
+def column_number(label: str) -> int:
+    value = 0
+    for char in label:
+        value = value * 26 + ord(char) - ord("A") + 1
+    return value
+
+
+def reject_json_constant(_value):
+    raise ValueError("non-standard JSON constant")
+
+
 def main():
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -217,12 +346,14 @@ def main():
     parser.add_argument("spreadsheet_id")
     parser.add_argument("--header", action="append", default=[], help="Explicit A1 header range, for the root spreadsheet only")
     parser.add_argument("--follow-id", action="append", default=[], help="Explicitly authorize following this IMPORTRANGE ID (repeatable)")
-    parser.add_argument("--chunk-rows", type=int, default=500, help="Rows per read-only API request")
+    parser.add_argument("--chunk-rows", type=int, help="Always read this many rows per API request; default is one request per sheet with fallback to 500-row chunks")
     parser.add_argument("--include-setting-values", action="store_true", help="Include literal input/format rule values")
     parser.add_argument("--mask-ids", action="store_true", help="Mask spreadsheet IDs in output")
+    parser.add_argument("--reviewed-cells", help="Merge a human-reviewed cell JSON file; does not fetch these cells")
     args = parser.parse_args()
-    if args.chunk_rows < 1 or any(not ID.fullmatch(i) for i in [args.spreadsheet_id, *args.follow_id]):
+    if (args.chunk_rows is not None and args.chunk_rows < 1) or any(not ID.fullmatch(i) for i in [args.spreadsheet_id, *args.follow_id]):
         parser.error("spreadsheet IDs or chunk size are invalid")
+    reviewed_cells = load_reviewed_cells(Path(args.reviewed_cells), args.spreadsheet_id) if args.reviewed_cells else None
     client = gspread.service_account(scopes=[READONLY])
     pending = deque([args.spreadsheet_id])
     allowed = set(args.follow_id)
@@ -245,15 +376,23 @@ def main():
         result["unfollowed_import_ids"].extend(sorted(imports - allowed - visited))
         args.header = []
     result["unfollowed_import_ids"] = sorted(set(result["unfollowed_import_ids"]) - visited)
+    if reviewed_cells is not None:
+        result["reviewed_cells"] = reviewed_cells
     if args.mask_ids:
         result = mask_ids(result)
     json.dump(result, sys.stdout, ensure_ascii=False, indent=2)
     print()
 
 
+def failure_summary(exc: Exception) -> str:
+    status = grid_error_status(exc)
+    http_status = f" (HTTP {status})" if isinstance(status, int) and not isinstance(status, bool) and 100 <= status <= 599 else ""
+    return f"Extraction failed: {type(exc).__name__}{http_status}"
+
+
 if __name__ == "__main__":
     try:
         main()
     except Exception as exc:
-        print(f"Extraction failed: {type(exc).__name__}", file=sys.stderr)
+        print(failure_summary(exc), file=sys.stderr)
         sys.exit(1)

@@ -28,7 +28,65 @@ class FakeHTTP:
         raise AssertionError(fields)
 
 
+class GridResponseError(Exception):
+    def __init__(self, status):
+        self.response = type("Response", (), {"status_code": status})()
+        super().__init__(str(status))
+
+
+class GridHTTP:
+    def __init__(self, row_count, fail_large_status=None, fail_chunk=None, title="明細"):
+        self.row_count = row_count
+        self.fail_large_status = fail_large_status
+        self.fail_chunk = fail_chunk
+        self.title = title
+        self.calls = []
+        self.failed_large_once = False
+
+    def fetch_sheet_metadata(self, spreadsheet_id, params):
+        self.calls.append(params)
+        fields = params["fields"]
+        if fields == s.META_FIELDS:
+            return {"properties": {"title": "対象"}, "sheets": [{
+                "properties": {"sheetId": 1, "title": self.title, "gridProperties": {"rowCount": self.row_count, "columnCount": 2}},
+                "conditionalFormats": [],
+            }]}
+        if fields != s.GRID_FIELDS:
+            raise AssertionError(fields)
+
+        first, last = map(int, params["ranges"].split("!")[1].split(":"))
+        width = last - first + 1
+        if self.fail_large_status and width > s.DEFAULT_CHUNK_ROWS:
+            raise GridResponseError(self.fail_large_status)
+        if self.fail_chunk and (first, last) == self.fail_chunk:
+            raise GridResponseError(503)
+
+        row_data = []
+        for row in range(first, last + 1):
+            values = [{"userEnteredValue": {"formulaValue": "=1"}}]
+            if row == 2:
+                values.append({"effectiveValue": {"errorValue": {"type": "REF"}}})
+            row_data.append({"values": values})
+        return {"sheets": [{"data": [{"startRow": first - 1, "rowData": row_data}]}]}
+
+
+def fake_client(http):
+    return type("Client", (), {"http_client": http})()
+
+
 class StructureTest(unittest.TestCase):
+    def test_failure_summary_reports_only_numeric_http_status(self):
+        error = GridResponseError(403)
+        error.response.url = "https://example.invalid/private?token=secret"
+        error.response.text = "sensitive API response body"
+        self.assertEqual(s.failure_summary(error), "Extraction failed: GridResponseError (HTTP 403)")
+        self.assertNotIn("secret", s.failure_summary(error))
+        self.assertNotIn("sensitive", s.failure_summary(error))
+
+        malformed = RuntimeError("private response body")
+        malformed.code = "not a status"
+        self.assertEqual(s.failure_summary(malformed), "Extraction failed: RuntimeError")
+
     def test_formula_only_fields_and_grouping(self):
         http = FakeHTTP()
         client = type("Client", (), {"http_client": http})()
@@ -37,7 +95,7 @@ class StructureTest(unittest.TestCase):
         group = result["sheets"][0]["formulas"][0]
         self.assertEqual(group["count"], 2)
         self.assertEqual(group["ranges"], ["A1:A2"])
-        self.assertNotIn("非公開", str(result))
+        self.assertIn("非公開", str(result))
         self.assertTrue(all("formattedValue" not in c["fields"] for c in http.calls))
         self.assertIn("effectiveValue(errorValue(type))", http.calls[1]["fields"])
         self.assertNotIn("message", http.calls[1]["fields"])
@@ -86,7 +144,7 @@ class StructureTest(unittest.TestCase):
         self.assertNotIn(sid, masked)
         self.assertIn("<spreadsheet-1>", masked)
 
-    def test_distinct_validation_rules_stay_distinct_after_masking(self):
+    def test_validation_condition_values_are_retained_by_default(self):
         http = FakeHTTP()
         original = http.fetch_sheet_metadata
         def fetch(spreadsheet_id, params):
@@ -100,11 +158,120 @@ class StructureTest(unittest.TestCase):
         args = argparse.Namespace(chunk_rows=500, include_setting_values=False, header=[])
         result, _ = s.inspect_one(client, "abcdefghijklmnopqrstuv", args)
         self.assertEqual(len(result["sheets"][0]["data_validations"]), 2)
-        self.assertNotIn("別の値", str(result))
+        self.assertIn("別の値", str(result))
+
+    def test_conditional_format_literals_are_retained_by_default(self):
+        http = FakeHTTP()
+        original = http.fetch_sheet_metadata
+
+        def fetch(spreadsheet_id, params):
+            result = original(spreadsheet_id, params)
+            if params["fields"] == s.META_FIELDS:
+                result["sheets"][0]["conditionalFormats"] = [{
+                    "ranges": [{"sheetId": 1, "startRowIndex": 0}],
+                    "booleanRule": {"condition": {
+                        "type": "TEXT_EQ",
+                        "values": [{"userEnteredValue": "機密ではない条件値"}],
+                    }},
+                }]
+            return result
+
+        http.fetch_sheet_metadata = fetch
+        client = type("Client", (), {"http_client": http})()
+        args = argparse.Namespace(chunk_rows=500, include_setting_values=False, header=[])
+        result, _ = s.inspect_one(client, "abcdefghijklmnopqrstuv", args)
+        self.assertEqual(
+            result["sheets"][0]["conditional_formats"][0]["booleanRule"]["condition"]["values"][0]["userEnteredValue"],
+            "機密ではない条件値",
+        )
+
+    def test_setting_values_flag_still_controls_validation_help_text(self):
+        rule = {"condition": {"values": [{"userEnteredValue": "候補"}]}, "inputMessage": "説明"}
+        self.assertEqual(s.mask_settings(rule, False), {
+            "condition": {"values": [{"userEnteredValue": "候補"}]}, "inputMessage": "<masked>"
+        })
+        self.assertEqual(s.mask_settings(rule, True), rule)
 
     def test_settings_formula_references_are_traversed(self):
         rules = {"booleanRule": {"condition": {"values": [{"userEnteredValue": "=Sheet2!A1"}, {"userEnteredValue": "private"}]}}}
         self.assertEqual(list(s.setting_formulas(rules)), ["=Sheet2!A1"])
+
+
+class AdaptiveGridReadTest(unittest.TestCase):
+    def args(self, chunk_rows=None):
+        return argparse.Namespace(chunk_rows=chunk_rows, include_setting_values=False, header=[])
+
+    def test_default_success_reads_each_sheet_in_one_grid_call_without_missing_cells(self):
+        http = GridHTTP(1201)
+        result, _ = s.inspect_one(fake_client(http), "abcdefghijklmnopqrstuv", self.args())
+        grid_calls = [call for call in http.calls if call["fields"] == s.GRID_FIELDS]
+        self.assertEqual([call["ranges"] for call in grid_calls], ["'明細'!1:1201"])
+        formulas = result["sheets"][0]["formulas"][0]
+        self.assertEqual(formulas["count"], 1201)
+        self.assertEqual(formulas["ranges"], ["A1:A1201"])
+        self.assertEqual(result["sheets"][0]["errors"], [{"type": "REF", "count": 1, "ranges": ["B2"]}])
+
+    def test_sheet_title_with_apostrophe_is_escaped_once(self):
+        http = GridHTTP(2, title="O'Brien")
+        s.inspect_one(fake_client(http), "abcdefghijklmnopqrstuv", self.args())
+        ranges = [call["ranges"] for call in http.calls if call["fields"] == s.GRID_FIELDS]
+        self.assertEqual(ranges, ["'O''Brien'!1:2"])
+
+    def test_503_retries_once_then_falls_back_and_keeps_all_rows(self):
+        http = GridHTTP(1201, fail_large_status=503)
+        result, _ = s.inspect_one(fake_client(http), "abcdefghijklmnopqrstuv", self.args())
+        ranges = [call["ranges"] for call in http.calls if call["fields"] == s.GRID_FIELDS]
+        self.assertEqual(ranges, ["'明細'!1:1201", "'明細'!1:1201", "'明細'!1:500", "'明細'!501:1000", "'明細'!1001:1201"])
+        self.assertEqual(result["sheets"][0]["formulas"][0]["count"], 1201)
+        self.assertEqual(result["sheets"][0]["errors"][0]["ranges"], ["B2"])
+
+    def test_timeout_falls_back_without_repeating_the_large_request(self):
+        class TimeoutHTTP(GridHTTP):
+            def fetch_sheet_metadata(self, spreadsheet_id, params):
+                if params["fields"] == s.GRID_FIELDS and params["ranges"] == "'明細'!1:1201":
+                    self.calls.append(params)
+                    raise TimeoutError("timed out")
+                return super().fetch_sheet_metadata(spreadsheet_id, params)
+
+        http = TimeoutHTTP(1201)
+        result, _ = s.inspect_one(fake_client(http), "abcdefghijklmnopqrstuv", self.args())
+        ranges = [call["ranges"] for call in http.calls if call["fields"] == s.GRID_FIELDS]
+        self.assertEqual(ranges, ["'明細'!1:1201", "'明細'!1:500", "'明細'!501:1000", "'明細'!1001:1201"])
+        self.assertEqual(result["sheets"][0]["formulas"][0]["count"], 1201)
+
+    def test_504_falls_back_without_repeating_the_timed_out_request(self):
+        http = GridHTTP(1201, fail_large_status=504)
+        result, _ = s.inspect_one(fake_client(http), "abcdefghijklmnopqrstuv", self.args())
+        ranges = [call["ranges"] for call in http.calls if call["fields"] == s.GRID_FIELDS]
+        self.assertEqual(ranges, ["'明細'!1:1201", "'明細'!1:500", "'明細'!501:1000", "'明細'!1001:1201"])
+        self.assertEqual(result["sheets"][0]["formulas"][0]["count"], 1201)
+
+    def test_fallback_failure_is_not_hidden(self):
+        http = GridHTTP(1201, fail_large_status=503, fail_chunk=(501, 1000))
+        with self.assertRaises(GridResponseError) as raised:
+            s.inspect_one(fake_client(http), "abcdefghijklmnopqrstuv", self.args())
+        self.assertEqual(raised.exception.response.status_code, 503)
+        self.assertEqual(
+            [call["ranges"] for call in http.calls if call["fields"] == s.GRID_FIELDS][-2:],
+            ["'明細'!1:500", "'明細'!501:1000"],
+        )
+
+    def test_non_retryable_errors_do_not_split_or_retry(self):
+        for status in (400, 401, 403, 429):
+            with self.subTest(status=status):
+                http = GridHTTP(1201, fail_large_status=status)
+                with self.assertRaises(GridResponseError):
+                    s.inspect_one(fake_client(http), "abcdefghijklmnopqrstuv", self.args())
+                self.assertEqual(
+                    len([call for call in http.calls if call["fields"] == s.GRID_FIELDS]), 1
+                )
+
+    def test_explicit_chunk_rows_are_used_from_the_first_request(self):
+        http = GridHTTP(1201)
+        result, _ = s.inspect_one(fake_client(http), "abcdefghijklmnopqrstuv", self.args(400))
+        ranges = [call["ranges"] for call in http.calls if call["fields"] == s.GRID_FIELDS]
+        self.assertEqual(ranges, ["'明細'!1:400", "'明細'!401:800", "'明細'!801:1200", "'明細'!1201:1201"])
+        self.assertEqual(result["sheets"][0]["formulas"][0]["count"], 1201)
 
 
 if __name__ == "__main__":

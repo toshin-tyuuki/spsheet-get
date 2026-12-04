@@ -1,11 +1,11 @@
 # はじめての使い方
 
-Googleスプレッドシートの構造をJSONに取り出す手順．例はWindowsの[PowerShell 7](https://learn.microsoft.com/ja-jp/powershell/scripting/install/installing-powershell-on-windows)で実行する．Windows PowerShell 5.1では，リダイレクト時にJSONの文字コードが変わる．このツールは元のシートを変更しない．
+Googleスプレッドシート全体の数式・構造をJSONに取り出し，必要なら人が指定した見出しも加える手順．WindowsではPowerShell 7，macOS・Linuxではsh，bash，zshで実行できる．Windows PowerShell 5.1ではリダイレクト時にJSONの文字コードが変わるため，PowerShell 7を使う．このツールは元のシートを変更しない．
 
 ## 1. 必要なもの
 
 - このリポジトリのファイル一式と，インターネット接続．
-- [uv](https://docs.astral.sh/uv/getting-started/installation/)．このプロジェクトはPython 3.14以上を使う．
+- [uv](https://docs.astral.sh/uv/getting-started/installation/)．未導入なら，導入をAIに依頼してよい．
 - Google Cloudのプロジェクトと，対象シートに閲覧権限を持つサービスアカウント．個人Googleアカウントでの対話ログインには対応していない．
 
 ## 2. Google側の準備
@@ -21,10 +21,18 @@ Googleスプレッドシートの構造をJSONに取り出す手順．例はWind
 
 ## 3. 環境を準備する
 
-PowerShell 7を開き，リポジトリを置いたフォルダに移動する．パスは実際の場所に置き換える．
+使用するシェルの例を選び，リポジトリを置いたフォルダに移動する．パスは実際の場所に置き換える．
 
 ```powershell
 cd "C:\path\to\spsheet-get"
+uv --version
+uv sync --locked
+```
+
+macOS・Linuxのsh，bash，zshでは次のようにする．
+
+```sh
+cd "/path/to/spsheet-get"
 uv --version
 uv sync --locked
 ```
@@ -41,30 +49,118 @@ https://docs.google.com/spreadsheets/d/ここがスプレッドシートID/edit
 
 IDをコピーする．
 
-## 5. 構造を抽出する
+## 5. 全シートの数式・構造を抽出する
 
-以下の `ここにスプレッドシートID` をコピーしたIDに置き換える．`output` フォルダはGitの追跡対象から除外される．
+既定でスプレッドシートの全シートを調べ，数式を相対参照でまとめてJSONに出力する．通常のセル値は取得しない．出力には数式の位置・パターン，シート名，依存関係，エラー種別などが含まれる．
 
 ```powershell
 New-Item -ItemType Directory -Path output -Force | Out-Null
-uv run --locked --no-sync python -m spsheet_get.structure "ここにスプレッドシートID" > output/structure.json
+$OutputPath = "output/structure.json"
+if (Test-Path $OutputPath) { throw "出力先が既にあります: $OutputPath" }
+uv run --locked --no-sync python -m spsheet_get.structure "ここにスプレッドシートID" > $OutputPath
 $LASTEXITCODE
 ```
 
-最後の値が `0` なら完了である．`output/structure.json` に結果が保存される．同じコマンドは既存ファイルを上書きするため，結果を残す場合は別のファイル名を指定する．失敗時も出力ファイルができることがあるので，終了コードを確認する．
+macOS・Linuxでは次のように実行する．出力ファイルが既にある場合は上書きせず失敗する．
 
-## 6. 必要な情報を追加する
+```sh
+mkdir -p output
+(
+set -C
+spsheet_output="output/structure.json"
+if uv run --locked --no-sync python -m spsheet_get.structure "ここにスプレッドシートID" > "$spsheet_output"; then
+  spsheet_exit_code=0
+else
+  spsheet_exit_code=$?
+fi
+printf '終了コード: %s\n' "$spsheet_exit_code"
+)
+```
 
-セルの見出しは既定では取得しない．見出しがある場所が分かっている場合だけ，範囲を指定する．次は `Sheet1` のA1〜D1を取得する例である．直接入力または数式の結果が文字列のセルを取得する．数値の見出しは取得しない．
+`set -C` は括弧内で既存ファイルへの上書きを抑止する．各例の出力名は固定なので，2回目以降や別の例を実行するときは `output` のファイル名を変更する．
+
+終了コードが `0` なら完了である．出力JSONにはスプレッドシートIDやシート名，数式中の文字列・URL，入力規則・条件付き書式の条件値が含まれる．条件値や数式の文字列には人名などが含まれ得る．`--mask-ids` はIDを置き換えるが，それ以外の機密情報は検出しない．共有前に内容を確認する．
+
+## 6. 見出しをCLIで追加する
+
+見出しがある範囲が分かっていれば，`--header` を必要な範囲の数だけ付けて全シートの数式・構造と一緒に出力できる．出力ファイル名は既存ファイルと重ならないようにする．
 
 ```powershell
-uv run --locked --no-sync python -m spsheet_get.structure "ここにスプレッドシートID" --header "'Sheet1'!A1:D1" > output/with-headers.json
+$OutputPath = "output/structure-with-headers.json"
+if (Test-Path $OutputPath) { throw "出力先が既にあります: $OutputPath" }
+uv run --locked --no-sync python -m spsheet_get.structure "ここにスプレッドシートID" `
+  --header "'Sheet1'!A1:D1" `
+  --header "'別シート'!A1:D1" > $OutputPath
 $LASTEXITCODE
 ```
 
-`IMPORTRANGE` の参照先は既定では開かない．参照先の閲覧が許可されているときは，そのIDを `--follow-id "参照先ID"` で指定する．複数ある場合はオプションを繰り返す．`--mask-ids` を付けると，出力中のスプレッドシートIDを伏せる．
+macOS・Linuxでは次のようにする．
 
-## 7. 結果を確認する
+```sh
+mkdir -p output
+(
+set -C
+spsheet_output="output/structure-with-headers.json"
+if uv run --locked --no-sync python -m spsheet_get.structure "ここにスプレッドシートID" \
+  --header "'Sheet1'!A1:D1" \
+  --header "'別シート'!A1:D1" > "$spsheet_output"; then
+  spsheet_exit_code=0
+else
+  spsheet_exit_code=$?
+fi
+printf '終了コード: %s\n' "$spsheet_exit_code"
+)
+```
+
+シート名と範囲は実際のものに置き換える．取得するのは指定範囲だけで，直接入力値または数式結果の文字列型だけが `headers` に加わる．数値・真偽値も含めたい場合や，どのセルを含めるか画面で確認したい場合は次の画面を使う．出力には指定した見出しの値のほか，スプレッドシートID・シート名・数式内の文字列やURLも含まれることがある．AIや他者に渡す前にJSONを開いて確認する．
+
+## 7. 人がセルを画面で確認して追加する
+
+見出しの位置が分からない場合などに，人が候補範囲を確認し，共有してよいセルを選べる．次のコマンドを人が実行するか，AIに画面の起動を依頼する．AIはID・シート・範囲を入力したり，画面の内容を確認したり，セル選択や承認を代行したりしない．
+
+確認画面のコマンド（Windows PowerShell 7）：
+
+```powershell
+uv run --locked --no-sync python -m spsheet_get.review_cells
+```
+
+macOS・Linuxでも同じコマンドをターミナルで実行する．
+
+1. 画面にスプレッドシートIDを入力してシート一覧を読み込む．
+2. シート名を選び，範囲（例：`A1:D10`）を追加する．1回の範囲は最大200セル．複数のシート・範囲が必要なら同じように追加する．
+3. 追加した範囲の候補を表示し，値・型・表示を確認する．取り込む候補を個別に選ぶか「全選択」で選び，「全解除」で選択を戻す．
+4. すべての候補を確認したら，選択したセルをまとめて保存する．保存先は `output` などGit管理外を選ぶ．画面を閉じれば保存せず終了する．
+5. 保存した1つのファイルを以下のように指定し，構造情報と合わせる．IDとファイル名は実際のものに置き換える．
+
+```powershell
+$OutputPath = "output/structure-reviewed.json"
+if (Test-Path $OutputPath) { throw "出力先が既にあります: $OutputPath" }
+uv run --locked --no-sync python -m spsheet_get.structure "ここにスプレッドシートID" --reviewed-cells output/reviewed-cells.json > $OutputPath
+$LASTEXITCODE
+```
+
+macOS・Linuxでの実行例：
+
+```sh
+mkdir -p output
+(
+set -C
+spsheet_output="output/structure-reviewed.json"
+if uv run --locked --no-sync python -m spsheet_get.structure "ここにスプレッドシートID" \
+  --reviewed-cells output/reviewed-cells.json > "$spsheet_output"; then
+  spsheet_exit_code=0
+else
+  spsheet_exit_code=$?
+fi
+printf '終了コード: %s\n' "$spsheet_exit_code"
+)
+```
+
+出力名は例のままでは再利用できないため，2回目以降は別名にする．画面で保存するときも既存のファイルを選ばず，新しい名前を使う．選択したセルの値は承認ファイルと構造出力の両方に残るので，共有先を確認する．`--reviewed-cells` は保存済みデータを取り込み，追加でセル値を取得しない．
+
+入力規則・条件付き書式の条件値は既定で出力される．`--include-setting-values` は従来互換のため残しているが，指定は不要である．`IMPORTRANGE` の参照先を調べるときは，参照先IDを確認し，`--follow-id "参照先ID"` を指定する．`--follow-id` は人が実行する．`--mask-ids` は出力中のスプレッドシートIDを伏せる．AI向けのルールは [AGENTS.md](../AGENTS.md) に記載している．同じOSアカウントでの運用ルールは技術的なアクセス制御ではない．
+
+## 8. 結果を確認する
 
 `output` 内のJSONをテキストエディタで開く．主な項目は次のとおり．
 
@@ -77,14 +173,16 @@ $LASTEXITCODE
 | `formula_analysis_issues` | 解析できなかった式の位置と理由． |
 | `unfollowed_import_ids` / `failed_imports` | たどっていない参照先 / 取得に失敗した参照先． |
 
-通常の入力値や数値・文字列の計算結果は取得しない．ただし，指定した見出しは取得し，数式中の文字列・URL，文書名，シート名は出力に残る．`--mask-ids` はIDだけを伏せるものであり，その他の機密情報は検出しない．AIや第三者に渡す前に内容を確認する．Gitの除外設定はファイルを他者から隠す機能ではない．
+通常の入力値や数値・文字列の計算結果は取得しない．ただし，人が指定した見出しや承認したセルに加えて，数式中の文字列・URL，入力規則・条件付き書式の条件値，文書名，シート名は出力に残る．条件値や数式の文字列には人名などが含まれ得る．`--mask-ids` はIDだけを伏せるものであり，その他の機密情報は検出しない．AIや第三者に渡す前に内容を確認する．Gitの除外設定はファイルを他者から隠す機能ではない．
 
 解析はGoogle Sheetsの全構文を網羅せず，動的な参照や配列数式の展開範囲は確定できない場合がある．出力は設計の確認材料であり，業務上の正しさを自動的に証明するものではない．
 
 ## うまく動かないとき
 
-- `uv` が見つからない：インストールとPowerShellの再起動を確認する．
+- `uv` が見つからない：AIにuvの導入を依頼するか，[公式の手順](https://docs.astral.sh/uv/getting-started/installation/)で導入し，PowerShellまたはターミナルで `uv --version` を確認する．
 - `FileNotFoundError`：鍵の配置先とファイル名を確認する．
-- `APIError`：シートのID，サービスアカウントへの共有，Google Sheets APIの有効化を確認する．この表示だけでは原因を特定できない．
-- 実行に時間がかかる：シートの設定行数を分割して読み取るため，行数が多いとAPI呼び出しも増える．
+- `APIError`：例として `Extraction failed: APIError (HTTP 403)` のように，HTTP status が分かる場合は表示する．レスポンス本文やURLは表示しないため，statusだけで詳細な原因までは特定できない．ID，サービスアカウントへの共有，Google Sheets APIの有効化を確認する．
+- 確認画面が起動しない：画面表示環境と，uvが使うPythonのTk対応を確認する．見出し文字列はCLIの `--header` でも取得できる．
+- 実行に時間がかかる：通常はシートごとに1回で取得する．500行を超える範囲で503が返ると全範囲を1回再試行し，再試行後も503/504またはタイムアウトなら500行ずつに分割する．504やタイムアウトは再試行せず分割する．分割後もエラーになる場合はそのエラーが表示される．常に小分けにする場合は `--chunk-rows 500` を指定する．
+- 終了コードが0以外，またはJSONが空・途中まで：表示されたエラーを確認する．終了コード0以外は成功ではない．失敗時に部分ファイルが残ることがあるため，その内容を成功扱いせず，別の出力名で再実行する．例の出力先は既存ファイルを上書きしない．
 
