@@ -170,6 +170,32 @@ class PureHelperTest(unittest.TestCase):
         self.assertIsNone(page_range(first, -1, sheet))
         self.assertEqual(page_range(second, -1, sheet), first)
 
+    def test_column_paging_moves_by_the_visible_width_and_stops_at_the_edges(self):
+        sheet = SheetInfo("S", 50, 26)
+        first = CellRange("S", 1, 1, 20, 10)
+        second = rc.page_columns(first, 1, sheet)
+        self.assertEqual((second.first_col, second.last_col, second.first_row, second.last_row), (11, 20, 1, 20))
+        third = rc.page_columns(second, 1, sheet)
+        self.assertEqual((third.first_col, third.last_col), (21, 26))
+        self.assertIsNone(rc.page_columns(third, 1, sheet))
+        self.assertIsNone(rc.page_columns(first, -1, sheet))
+        self.assertEqual(rc.page_columns(second, -1, sheet), first)
+
+    def test_launch_arguments_become_a_suggestion_and_bad_ones_are_refused(self):
+        parser = rc.build_parser("x")
+        args = parser.parse_args(["--id", f"https://docs.google.com/spreadsheets/d/{SID}/edit", "--suggest", "'名簿'!A1:D1",
+                                  "--suggest", "'評価'!B2:C3", "--reason", "列の意味を\n確認する", "--save-as", "output/r.json"])
+        suggestion = rc.suggestion_from_args(parser, args)
+        self.assertEqual(suggestion.spreadsheet_id, SID)
+        self.assertEqual([r.cells_a1 for r in suggestion.ranges], ["A1:D1", "B2:C3"])
+        self.assertEqual(suggestion.reason, "列の意味を 確認する")
+        self.assertEqual(suggestion.save_as, Path("output/r.json"))
+        self.assertEqual(rc.suggestion_from_args(parser, parser.parse_args([])), rc.Suggestion())
+        for bad in (["--id", "nope"], ["--suggest", "A1:B2"], ["--suggest", "S!A1:Z999"],
+                    ["--reason", "あ" * (rc.MAX_REASON + 1)], ["--suggest", "S!A1"] * (rc.MAX_SUGGESTIONS + 1)):
+            with self.subTest(bad=bad), mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+                rc.suggestion_from_args(parser, parser.parse_args(bad))
+
     def test_error_messages_are_actionable_and_do_not_echo_response_bodies(self):
         def api_error(status, body="秘密の本文 https://sheets.example/secret"):
             exc = RuntimeError(body)
@@ -449,6 +475,75 @@ class ScreenTest(unittest.TestCase):
         ask.assert_called_once()
         self.assertEqual(self.app.store.count, 1)
         self.assertEqual(self.app.store.spreadsheet_id, SID)
+
+    def make_suggested(self, suggestion):
+        for child in self.root.winfo_children():
+            child.destroy()
+        self.log.clear()
+        sheets = [SheetInfo("名簿", 100, 26), SheetInfo("評価", 30, 5)]
+        self.app = CellReview(self.root, client_factory=lambda: fake_client(sheets, self.log),
+                              worker=ImmediateWorker(), suggestion=suggestion)
+        self.root.update()
+
+    def test_a_suggestion_prefills_but_loads_and_selects_nothing_until_the_person_acts(self):
+        self.make_suggested(rc.Suggestion(SID, (parse_range("'評価'!B2:C3"), parse_range("'名簿'!A1:B2")), "点数を確認する"))
+        self.assertEqual(self.app.id_text.get(), SID)
+        self.assertEqual(self.log, [])                               # nothing fetched yet
+        self.app.show_suggested(parse_range("'名簿'!A1:B2"))
+        self.assertIn("先に", self.app.status.get())
+        self.assertEqual(self.log, [])
+        self.app.on_id_submit()                                      # the person presses "読み込む"
+        self.root.update()
+        self.assertEqual(self.app.current.title, "評価")             # the first suggested range, not the default one
+        self.assertEqual(self.app.grid.range, CellRange("評価", 2, 2, 3, 3))
+        self.assertEqual(self.app.store.count, 0)                    # no auto-selection
+        self.assertEqual(self.app.sheet_list.curselection(), (1,))
+        self.app.show_suggested(parse_range("'名簿'!A1:B2"))         # a suggestion button for another sheet
+        self.assertEqual((self.app.current.title, self.app.sheet_list.curselection()), ("名簿", (0,)))
+        self.assertEqual(self.app.store.count, 0)
+        self.app.show_suggested(parse_range("'無い'!A1:B2"))
+        self.assertIn("ない", self.app.status.get())
+        self.assertEqual(self.app.current.title, "名簿")
+
+    def test_scrolling_or_moving_past_the_end_loads_the_neighbouring_rows_and_columns(self):
+        self.load()
+        grid = self.app.grid
+        with mock.patch.object(grid.body, "yview", return_value=(0.0, 1.0)):
+            grid._wheel(SimpleNamespace(delta=-120), False)          # wheel down at the bottom
+        self.assertEqual(grid.range, CellRange("名簿", 21, 1, 40, 10))
+        with mock.patch.object(grid.body, "yview", return_value=(0.0, 1.0)):
+            grid._wheel(SimpleNamespace(delta=120), False)           # wheel up at the top: back, ending at the bottom
+        self.assertEqual(grid.range, CellRange("名簿", 1, 1, 20, 10))
+        self.assertEqual(grid.focus_pos, (20, 1))
+        grid.focus_pos = (20, 10)
+        grid._move(0, 1)                                             # arrow right at the last column
+        self.assertEqual(grid.range, CellRange("名簿", 1, 11, 20, 20))
+        grid._edge(0, -1)
+        self.assertEqual(grid.range.first_col, 1)
+        self.app.loading = True                                      # a load in flight: no second request
+        before = len(self.log)
+        grid._edge(1, 0)
+        self.assertEqual(len(self.log), before)
+
+    def test_shift_click_takes_the_rectangle_from_the_previous_click(self):
+        self.load()
+        self.click(2, 1)
+        grid = self.app.grid
+        grid._press(SimpleNamespace(x=1 * grid.cell_w + 5, y=3 * grid.cell_h + 5, state=1))   # B4 with Shift
+        grid._release(None)
+        self.assertEqual(self.app.store.count, 6)                    # A2:B4, each a name and a number
+
+    def test_the_save_dialog_starts_where_the_suggestion_says_but_only_in_an_existing_folder(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.make_suggested(rc.Suggestion(save_as=Path(directory) / "mine.json"))
+            with mock.patch.object(rc.filedialog, "asksaveasfilename", return_value="") as ask:
+                self.app.choose_destination()
+            self.assertEqual((ask.call_args.kwargs["initialdir"], ask.call_args.kwargs["initialfile"]),
+                             (directory, "mine.json"))
+            self.make_suggested(rc.Suggestion(save_as=Path(directory) / "missing" / "mine.json"))
+            with mock.patch.object(rc.filedialog, "asksaveasfilename", return_value="") as ask:
+                self.app.choose_destination()
+            self.assertNotEqual(ask.call_args.kwargs["initialdir"], str(Path(directory) / "missing"))
 
     def test_footer_with_the_save_button_stays_visible_at_the_minimum_window_size(self):
         self.load()

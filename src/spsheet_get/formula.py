@@ -8,6 +8,7 @@ are never grouped based on a partial interpretation.
 
 from __future__ import annotations
 
+import functools
 import re
 
 
@@ -31,6 +32,22 @@ _SUPPORTED_ERRORS = frozenset(
 )
 
 
+_QUOTED_REF_RE = re.compile(rf"'(?P<name>{_QUOTED_NAME})'!")
+_SHEET_PREFIX_SCAN_RE = re.compile(
+    rf"(?<![A-Za-z0-9_.])(?:'(?P<quoted>{_QUOTED_NAME})'|(?P<plain>{_PLAIN_NAME}))!"
+)
+_R1C1_RE = re.compile(r"(?<![A-Za-z0-9_.])R[0-9]+C[0-9]+(?![A-Za-z0-9_.])", re.IGNORECASE)
+_INCOMPLETE_RE = re.compile(r'[+*/^&=<>-]\s*(?:[),;}]|$)')
+_BRACKET_RE = re.compile(r"[(){}\[\]]")
+
+
+@functools.lru_cache(maxsize=8)
+def _scan_cached(formula: str) -> tuple[str, tuple[str, ...]]:
+    # normalize_formula and dependencies scan the same formula back to back, so a tiny cache halves the work.
+    masked, warnings = _scan_formula(formula)
+    return masked, tuple(warnings)
+
+
 def _scan_formula(formula: str) -> tuple[str, list[str]]:
     """Blank string literals and identify syntax that cannot be safely parsed.
 
@@ -43,9 +60,9 @@ def _scan_formula(formula: str) -> tuple[str, list[str]]:
     warnings: set[str] = set()
     i = 0
     while i < len(formula):
-        if formula[i] != '"':
-            i += 1
-            continue
+        i = formula.find('"', i)
+        if i < 0:
+            break
         start = i
         i += 1
         closed = False
@@ -67,7 +84,7 @@ def _scan_formula(formula: str) -> tuple[str, list[str]]:
 
     masked = "".join(chars)
     # Single quotes are only valid as escaped sheet-name delimiters followed by !.
-    quoted_ref = re.compile(rf"'(?P<name>{_QUOTED_NAME})'!")
+    quoted_ref = _QUOTED_REF_RE
     quoted_spans = [match.span() for match in quoted_ref.finditer(masked)]
     quote_positions = [m.start() for m in re.finditer("'", masked)]
     if len(quote_positions) % 2:
@@ -78,9 +95,7 @@ def _scan_formula(formula: str) -> tuple[str, list[str]]:
             warnings.add("unsupported_reference_syntax")
 
     # A ! must belong to a valid quoted or unquoted sheet qualifier.
-    sheet_prefix = re.compile(
-        rf"(?<![A-Za-z0-9_.])(?:'(?P<quoted>{_QUOTED_NAME})'|(?P<plain>{_PLAIN_NAME}))!"
-    )
+    sheet_prefix = _SHEET_PREFIX_SCAN_RE
     # A ! inside a quoted sheet name is part of the name; only the closing one counts.
     inside_quoted_name = {pos for start, end in quoted_spans for pos in range(start, end - 1)}
     bangs = {m.start() for m in re.finditer("!", masked) if m.start() not in inside_quoted_name}
@@ -93,12 +108,12 @@ def _scan_formula(formula: str) -> tuple[str, list[str]]:
     without_errors = _ERROR_RE.sub(" ", masked)
     if "#" in without_errors:
         warnings.add("unsupported_error_token")
-    if re.search(r"(?<![A-Za-z0-9_.])R[0-9]+C[0-9]+(?![A-Za-z0-9_.])", without_errors, re.IGNORECASE):
+    if _R1C1_RE.search(without_errors):
         warnings.add("unsupported_reference_syntax")
 
     syntax = re.sub(_STRING_RE, '"text"', formula)
     syntax = quoted_ref.sub('sheet!', syntax)
-    if re.search(r'[+*/^&=<>-]\s*(?:[),;}]|$)', syntax):
+    if _INCOMPLETE_RE.search(syntax):
         warnings.add('incomplete_expression')
 
     if "[" in without_errors or "]" in without_errors:
@@ -106,10 +121,10 @@ def _scan_formula(formula: str) -> tuple[str, list[str]]:
 
     stack: list[str] = []
     pairs = {")": "(", "}": "{", "]": "["}
-    for char in without_errors:
+    for char in _BRACKET_RE.findall(without_errors):
         if char in "({[":
             stack.append(char)
-        elif char in ")} ]".replace(" ", ""):
+        else:
             if not stack or stack.pop() != pairs[char]:
                 warnings.add("unbalanced_delimiter")
                 break
@@ -244,7 +259,7 @@ def normalize_formula(formula: str, row: int, col: int) -> str:
         raise TypeError("formula must be a string")
     if row < 1 or col < 1:
         raise ValueError("row and col must be positive 1-based coordinates")
-    _masked, warnings = _scan_formula(formula)
+    _masked, warnings = _scan_cached(formula)
     if warnings:
         return f"UNPARSED@R{row}C{col}:{formula}"
     return _normalize_supported(formula, row, col)
@@ -311,7 +326,8 @@ def dependencies(formula: str) -> dict[str, object]:
     if not isinstance(formula, str):
         raise TypeError("formula must be a string")
 
-    without_strings, warnings = _scan_formula(formula)
+    without_strings, scanned = _scan_cached(formula)
+    warnings = list(scanned)
     if "formula_too_long" in warnings:
         # Nothing was analysed: report it as unparsed, never as "no dependencies".
         return {
@@ -325,7 +341,7 @@ def dependencies(formula: str) -> dict[str, object]:
         }
     # Protect quoted sheet names before stripping error-like text; a legal tab
     # may itself contain strings such as #VALUE! in its title.
-    quoted_ref = re.compile(rf"'(?P<name>{_QUOTED_NAME})'!")
+    quoted_ref = _QUOTED_REF_RE
     protected_names: list[str] = []
     def hold_quoted(match: re.Match[str]) -> str:
         token = f"\x00Q{len(protected_names)}\x00"

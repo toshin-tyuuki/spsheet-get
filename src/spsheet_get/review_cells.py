@@ -294,6 +294,67 @@ def page_range(requested: CellRange, direction: int, sheet: SheetInfo | None) ->
     return CellRange(requested.sheet, first, requested.first_col, last, requested.last_col)
 
 
+def page_columns(requested: CellRange, direction: int, sheet: SheetInfo | None) -> CellRange | None:
+    """The neighbouring block of columns with the same width, or None at the sheet edge."""
+    width = requested.last_col - requested.first_col + 1
+    limit = min(sheet.cols, MAX_COLUMN) if sheet is not None and sheet.cols else MAX_COLUMN
+    first = max(1, requested.first_col + direction * width)
+    if first == requested.first_col or first > limit:
+        return None
+    return replace(requested, first_col=first, last_col=min(first + width - 1, limit))
+
+
+MAX_SUGGESTIONS = 12
+MAX_REASON = 200
+
+
+@dataclass(frozen=True)
+class Suggestion:
+    """What the AI proposes on the command line. It only pre-fills the screen: the person loads,
+    selects and saves."""
+
+    spreadsheet_id: str | None = None
+    ranges: tuple[CellRange, ...] = ()
+    reason: str = ""
+    save_as: Path | None = None
+
+
+def build_parser(prog=None) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=prog,
+        description="Open the review screen for choosing cell values to share. "
+                    "The options only pre-fill suggestions; the person loads, selects and saves.",
+    )
+    parser.add_argument("--id", dest="spreadsheet_id", metavar="ID_OR_URL",
+                        help="spreadsheet ID or URL to pre-fill (nothing is loaded until the person presses the button)")
+    parser.add_argument("--suggest", action="append", default=[], metavar="RANGE",
+                        help="range to offer as a button, e.g. \"'Sheet1'!A1:D1\" (repeatable)")
+    parser.add_argument("--reason", default="", help=f"why these ranges are needed, shown to the person ({MAX_REASON} characters)")
+    parser.add_argument("--save-as", metavar="PATH",
+                        help="folder and file name offered in the save dialog (the person still chooses)")
+    return parser
+
+
+def suggestion_from_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Suggestion:
+    spreadsheet_id = None
+    if args.spreadsheet_id is not None:
+        spreadsheet_id = extract_spreadsheet_id(args.spreadsheet_id)
+        if spreadsheet_id is None:
+            parser.error("--id: IDまたはURLの形式が不正")
+    if len(args.suggest) > MAX_SUGGESTIONS:
+        parser.error(f"--suggest は{MAX_SUGGESTIONS}個まで")
+    ranges = []
+    for text in args.suggest:
+        try:
+            ranges.append(parse_range(text))
+        except ValueError as exc:
+            parser.error(f"--suggest {text!r}: {exc}")
+    reason = re.sub(r"\s+", " ", args.reason).strip()
+    if len(reason) > MAX_REASON:
+        parser.error(f"--reason は{MAX_REASON}文字まで")
+    return Suggestion(spreadsheet_id, tuple(ranges), reason, Path(args.save_as) if args.save_as else None)
+
+
 def describe_error(exc: Exception) -> str:
     """A short, actionable message that never echoes the response body or URL."""
     if isinstance(exc, FileNotFoundError):
@@ -377,7 +438,8 @@ class SelectionStore:
         for candidate in candidates:
             self._cells[self.key(candidate)] = candidate
         dropped = 0
-        for key in [k for k in self._selected if k in set(inside) | set(map(self.key, candidates))]:
+        touched = set(inside) | set(map(self.key, candidates))
+        for key in [k for k in self._selected if k in touched]:
             old, new = self._selected[key], self._cells.get(key)
             if new is None or not new.selectable or (new.value_type, new.value) != (old.value_type, old.value):
                 del self._selected[key]
@@ -536,10 +598,12 @@ FOCUS = "#1a73e8"
 class GridView(ttk.Frame):
     """A spreadsheet-like grid: click or drag cells, click a header to take a whole row or column."""
 
-    def __init__(self, master, get_cell, is_selected, is_masked, on_toggle, on_restore, on_focus):
+    def __init__(self, master, get_cell, is_selected, is_masked, on_toggle, on_restore, on_focus, on_edge=None):
         super().__init__(master)
         self.get_cell, self.is_selected, self.is_masked = get_cell, is_selected, is_masked
         self.on_toggle, self.on_restore, self.on_focus = on_toggle, on_restore, on_focus
+        self._fitted: dict[tuple[str, int], str] = {}
+        self.on_edge = on_edge  # called with (d_row, d_col) when the person scrolls or moves past the shown range
         self.font = tkfont.nametofont("TkDefaultFont")
         self.cell_w = max(96, self.font.measure("0") * 14)
         self.cell_h = self.font.metrics("linespace") + 10
@@ -577,8 +641,12 @@ class GridView(ttk.Frame):
             self.body.bind(f"<{name}>", lambda _e, s=step: self._move(*s))
         self.body.bind("<space>", lambda _e: self.toggle_focused() or "break")
         self.body.bind("<Control-a>", lambda _e: self._toggle_all(self._all_keys()) or "break")
-        self.body.bind("<MouseWheel>", lambda e: self.body.yview_scroll(-1 if e.delta > 0 else 1, "units"))
-        self.body.bind("<Shift-MouseWheel>", lambda e: self.body.xview_scroll(-1 if e.delta > 0 else 1, "units"))
+        self.body.bind("<MouseWheel>", lambda e: self._wheel(e, False))
+        self.body.bind("<Shift-MouseWheel>", lambda e: self._wheel(e, True))
+        self.body.bind("<Next>", lambda _e: self._edge(1, 0) or "break")
+        self.body.bind("<Prior>", lambda _e: self._edge(-1, 0) or "break")
+        self.body.bind("<Shift-Next>", lambda _e: self._edge(0, 1) or "break")
+        self.body.bind("<Shift-Prior>", lambda _e: self._edge(0, -1) or "break")
         self.body.bind("<Configure>", lambda _e: self.render())
         self.show_message("スプレッドシートのIDまたはURLを貼り付ける")
 
@@ -591,6 +659,23 @@ class GridView(ttk.Frame):
         self.vbar.set(first, last)
         self.rows.yview_moveto(first)
 
+    def _edge(self, d_row: int, d_col: int) -> bool:
+        if self.range is None or self.on_edge is None:
+            return False
+        self.on_edge(d_row, d_col)
+        return True
+
+    def _wheel(self, event, horizontal: bool) -> None:
+        """Scroll inside the shown range; at its end, keep going into the neighbouring rows or columns."""
+        step = 1 if event.delta < 0 else -1
+        first, last = (self.body.xview() if horizontal else self.body.yview())
+        if (step > 0 and last >= 1.0) or (step < 0 and first <= 0.0):
+            self._edge(0, step) if horizontal else self._edge(step, 0)
+        elif horizontal:
+            self.body.xview_scroll(step, "units")
+        else:
+            self.body.yview_scroll(step, "units")
+
     # --- content ---------------------------------------------------------
     def show_message(self, text: str) -> None:
         self.range = None
@@ -601,7 +686,8 @@ class GridView(ttk.Frame):
         self.body.configure(scrollregion=(0, 0, 1, 1))
         self.body.create_text(24, 24, text=text, anchor="nw", fill="#666666", font=self.font, tags="message")
 
-    def set_range(self, requested: CellRange) -> None:
+    def set_range(self, requested: CellRange, from_end: tuple[bool, bool] = (False, False)) -> None:
+        """Show a range. `from_end` starts at the bottom / right, for a person who scrolled backwards."""
         self.range = requested
         self.head_w = self.font.measure("0") * max(2, len(str(requested.last_row))) + 24
         self.corner.configure(width=self.head_w)
@@ -611,9 +697,10 @@ class GridView(ttk.Frame):
         self.body.configure(scrollregion=(0, 0, ncols * self.cell_w, nrows * self.cell_h))
         self.cols.configure(scrollregion=(0, 0, ncols * self.cell_w, self.head_h))
         self.rows.configure(scrollregion=(0, 0, self.head_w, nrows * self.cell_h))
-        self.body.xview_moveto(0)
-        self.body.yview_moveto(0)
-        self.focus_pos = (requested.first_row, requested.first_col)
+        self.body.xview_moveto(1 if from_end[1] else 0)
+        self.body.yview_moveto(1 if from_end[0] else 0)
+        self.focus_pos = (requested.last_row if from_end[0] else requested.first_row,
+                          requested.last_col if from_end[1] else requested.first_col)
         self._draw_headers()
         self.render()
 
@@ -638,6 +725,15 @@ class GridView(ttk.Frame):
             self.rows.tag_bind(f"r{row}", "<Button-1>", lambda _e, rw=row: self._toggle_all(self._row_keys(rw)))
 
     def _fit(self, text: str, width: int) -> str:
+        key = (text, width)
+        fitted = self._fitted.get(key)
+        if fitted is None:
+            if len(self._fitted) > 5000:  # re-rendering a selection repeats the same cells; bound the memory
+                self._fitted.clear()
+            fitted = self._fitted[key] = self._fit_uncached(text, width)
+        return fitted
+
+    def _fit_uncached(self, text: str, width: int) -> str:
         text = re.sub(r"[\r\n\t]+", " ", text)
         if self.font.measure(text) <= width:
             return text
@@ -746,8 +842,14 @@ class GridView(ttk.Frame):
         pos = self._pos(event)
         if pos is None:
             return
-        self.anchor = pos
         self.drag_prev = {}
+        if getattr(event, "state", 0) & 0x1 and self.focus_pos is not None:
+            # Shift+click: take the rectangle from the previously clicked cell, so a long range needs no dragging
+            self.anchor, self.paint_state = self.focus_pos, True
+            self._paint(self.anchor, pos)
+            self._set_focus(pos)
+            return
+        self.anchor = pos
         key = self._selectable(*pos)
         self.paint_state = None if key is None else not self.is_selected(key)
         self._set_focus(pos)
@@ -758,8 +860,8 @@ class GridView(ttk.Frame):
 
     def _motion(self, event) -> None:
         pos = self._pos(event)
-        if pos is None or self.anchor is None:
-            return
+        if pos is None or self.anchor is None or pos == self.focus_pos:
+            return  # still in the same cell: nothing to repaint
         if self.paint_state is not None:
             self._paint(self.anchor, pos)
         self._set_focus(pos)
@@ -802,6 +904,9 @@ class GridView(ttk.Frame):
             return "break"
         row = min(max(self.focus_pos[0] + d_row, r.first_row), r.last_row)
         col = min(max(self.focus_pos[1] + d_col, r.first_col), r.last_col)
+        if (row, col) == self.focus_pos:
+            self._edge(d_row, d_col)  # already at the edge of the shown range: go on into the next rows or columns
+            return "break"
         self._set_focus((row, col))
         self._see(row, col)
         self.render()
@@ -921,8 +1026,11 @@ class CommandDialog(tk.Toplevel):
 
 
 class CellReview:
-    def __init__(self, root: tk.Tk, client_factory=None, worker=None):
+    def __init__(self, root: tk.Tk, client_factory=None, worker=None, suggestion: Suggestion | None = None):
         self.root = root
+        self.suggestion = suggestion or Suggestion()
+        self.loading = False
+        self.pending_end = (False, False)
         self.client_factory = client_factory or (lambda: gspread.service_account(scopes=[structure.READONLY]))
         self.client = None
         self.worker = worker or ThreadWorker(root)
@@ -972,6 +1080,7 @@ class CellReview:
         )
         self.hint.pack(side="top", fill="x", pady=(6, 8))
         outer.bind("<Configure>", lambda e: self.hint.configure(wraplength=max(300, e.width - 40)))
+        self._build_suggestions(outer)
 
         # The footer is packed before the body so a short window can never squeeze it out.
         footer = ttk.Frame(outer)
@@ -1005,8 +1114,10 @@ class CellReview:
         self.range_entry.pack(side="left", padx=(6, 4))
         self.range_entry.bind("<Return>", lambda _e: self.on_range_submit())
         ttk.Button(bar, text="表示", command=self.on_range_submit).pack(side="left")
-        ttk.Button(bar, text="◀ 前の行", command=lambda: self.page(-1)).pack(side="left", padx=(12, 2))
-        ttk.Button(bar, text="次の行 ▶", command=lambda: self.page(1)).pack(side="left")
+        ttk.Button(bar, text="▲ 前の行", command=lambda: self.page(-1)).pack(side="left", padx=(12, 2))
+        ttk.Button(bar, text="次の行 ▼", command=lambda: self.page(1)).pack(side="left")
+        ttk.Button(bar, text="◀ 左の列", command=lambda: self.page(-1, columns=True)).pack(side="left", padx=(8, 2))
+        ttk.Button(bar, text="右の列 ▶", command=lambda: self.page(1, columns=True)).pack(side="left")
         ttk.Button(bar, text="見出し行", command=self.show_header).pack(side="left", padx=(12, 0))
         mode = ttk.Frame(right)
         mode.pack(side="top", fill="x", pady=(0, 6))
@@ -1017,7 +1128,9 @@ class CellReview:
         ttk.Button(mode, text="表示中を解除", command=lambda: self.grid.select_visible(False)).pack(side="right")
         ttk.Button(mode, text="表示中を全選択", command=lambda: self.grid.select_visible(True)).pack(side="right", padx=(0, 6))
         usage = ttk.Label(right, style="Hint.TLabel", justify="left", text=(
-            f"クリック・ドラッグでセルを選ぶ．行番号・列の見出しで行・列ごと選ぶ．矢印キーとスペースでも操作できる．"
+            f"クリック・ドラッグでセルを選ぶ（Shiftを押しながらクリックすると，前に触れたセルからの範囲を選ぶ）．"
+            f"行番号・列の見出しで行・列ごと選ぶ．矢印キーとスペースでも操作できる．"
+            f"ホイール・PageUp/PageDown・矢印キーで端まで進むと，続きの行が読み込まれる（Shiftを加えると列）．"
             f"◐ は仮名化して保存するセルで，同じ文字列は同じ〈仮名n〉になる（元の値は保存されない）．"
             f"空欄とエラーは取り込めない．1回の表示は最大{MAX_CELLS}セル．"
         ))
@@ -1026,14 +1139,50 @@ class CellReview:
         detail.pack(side="bottom", fill="x", pady=(6, 0))
         right.bind("<Configure>", lambda e: [w.configure(wraplength=max(240, e.width - 12)) for w in (usage, detail)])
         self.grid = GridView(right, self.store.get, self.store.is_selected, self.store.is_masked,
-                             self.on_toggle, self.on_restore, self.on_focus_cell)
+                             self.on_toggle, self.on_restore, self.on_focus_cell, self.on_edge)
         self.grid.pack(side="top", fill="both", expand=True)
         body.add(right, weight=1)
 
         self.id_entry.bind("<Return>", lambda _e: self.on_id_submit())
         self.id_entry.bind("<<Paste>>", lambda _e: self.root.after(60, self.on_id_submit))
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
-        self.id_entry.focus_set()
+        if self.suggestion.spreadsheet_id:
+            self.id_text.set(self.suggestion.spreadsheet_id)
+            self.status.set("提案されたIDが入っている．「読み込む」を押すと，シート一覧と最初の提案範囲が表示される")
+            self.load_button.focus_set()
+        else:
+            self.id_entry.focus_set()
+
+    def _build_suggestions(self, parent) -> None:
+        """The AI's proposal: a note and one button per range. Choosing a button only shows that range."""
+        s = self.suggestion
+        if not (s.reason or s.ranges):
+            return
+        frame = ttk.LabelFrame(parent, text="AIからの提案（表示するだけで，選択や保存は行われない）", padding=(8, 4))
+        frame.pack(side="top", fill="x", pady=(0, 8))
+        if s.reason:
+            ttk.Label(frame, text=s.reason, wraplength=900, justify="left").pack(anchor="w")
+        if s.ranges:
+            row = ttk.Frame(frame)
+            row.pack(anchor="w", fill="x", pady=(4, 0))
+            ttk.Label(row, text="見る範囲:").pack(side="left", padx=(0, 6))
+            for requested in s.ranges:
+                ttk.Button(row, text=f"{requested.sheet}  {requested.cells_a1}",
+                           command=lambda r=requested: self.show_suggested(r)).pack(side="left", padx=(0, 6))
+
+    def show_suggested(self, requested: CellRange) -> None:
+        if not self.sheets:
+            self.status.set("先にスプレッドシートを読み込む")
+            return
+        sheet = next((s for s in self.sheets if s.title == requested.sheet and s.has_grid), None)
+        if sheet is None:
+            self.status.set(f"提案のシート「{requested.sheet}」がこのスプレッドシートにない")
+            return
+        changed = self.current is None or self.current.title != sheet.title
+        self.current = sheet
+        if changed:
+            self.refresh_sheet_list(force=True)
+        self.load_range(requested)
 
     # --- loading ---------------------------------------------------------
     def _client(self):
@@ -1078,6 +1227,7 @@ class CellReview:
     def _sheets_loaded(self, token: int, spreadsheet_id: str, sheets, exc) -> None:
         if token != self.request_id:
             return
+        self.loading = False
         if exc is not None:
             self._idle(describe_error(exc))
             return
@@ -1096,6 +1246,11 @@ class CellReview:
             self._idle("セルを持つシートがない")
             return
         self._idle(f"{len(sheets)} シートを読み込んだ")
+        suggested = next((r for r in self.suggestion.ranges
+                          if any(s.title == r.sheet and s.has_grid for s in sheets)), None)
+        if suggested is not None:
+            self.show_suggested(suggested)
+            return
         self.sheet_list.selection_set(first)
         self.select_sheet(first)
 
@@ -1119,14 +1274,22 @@ class CellReview:
         if self.current is not None:
             self.load_range(header_range(self.current))
 
-    def page(self, direction: int) -> None:
-        if self.current_range is None:
+    def page(self, direction: int, columns: bool = False) -> None:
+        if self.current_range is None or self.loading:
             return
-        target = page_range(self.current_range, direction, self.current)
+        target = (page_columns if columns else page_range)(self.current_range, direction, self.current)
         if target is None:
-            self.status.set("これ以上，その方向に行がない")
+            self.status.set("これ以上，その方向に" + ("列がない" if columns else "行がない"))
             return
+        self.pending_end = (direction < 0 and not columns, direction < 0 and columns)
         self.load_range(target)
+
+    def on_edge(self, d_row: int, d_col: int) -> None:
+        """The grid was scrolled or moved past its end: show the neighbouring rows or columns."""
+        if d_row:
+            self.page(d_row)
+        elif d_col:
+            self.page(d_col, columns=True)
 
     def on_range_submit(self) -> None:
         if self.current is None:
@@ -1148,6 +1311,7 @@ class CellReview:
         if spreadsheet_id is None:
             return
         token = self._next_request()
+        self.loading = True
         self.range_text.set(requested.cells_a1)
         self._busy(f"{requested.sheet} の {requested.cells_a1} を読み込み中…")
         self.worker.submit(
@@ -1158,12 +1322,14 @@ class CellReview:
     def _range_loaded(self, token: int, requested: CellRange, candidates, exc) -> None:
         if token != self.request_id:
             return
+        self.loading = False
+        from_end, self.pending_end = self.pending_end, (False, False)
         if exc is not None:
             self._idle(describe_error(exc))
             return
         dropped = self.store.update(requested, candidates)
         self.current_range = requested
-        self.grid.set_range(requested)
+        self.grid.set_range(requested, from_end)
         self.detail_text.set("")
         self.refresh_selection()
         message = f"{requested.sheet} の {requested.cells_a1} を表示中"
@@ -1240,11 +1406,18 @@ class CellReview:
             output.mkdir(exist_ok=True)
         except OSError:
             output = Path.cwd()
+        name = f"reviewed-cells-{datetime.now():%Y%m%d-%H%M%S}.json"
+        suggested = self.suggestion.save_as
+        if suggested is not None:
+            # a suggestion only fills in the dialog: the folder must already exist, and the person can change both
+            if suggested.parent.is_dir():
+                output = suggested.parent
+            name = suggested.name or name
         return filedialog.asksaveasfilename(
             parent=self.root,
             title="承認済みセルJSONの保存先",
             initialdir=str(output),
-            initialfile=f"reviewed-cells-{datetime.now():%Y%m%d-%H%M%S}.json",
+            initialfile=name,
             defaultextension=".json",
             filetypes=[("JSON", "*.json")],
         )
@@ -1282,9 +1455,10 @@ class CellReview:
 
 
 def main(argv=None, prog=None) -> None:
-    argparse.ArgumentParser(prog=prog, description="Open the review screen for choosing cell values to share.").parse_args(argv)
+    parser = build_parser(prog)
+    suggestion = suggestion_from_args(parser, parser.parse_args(argv))
     root = tk.Tk()
-    CellReview(root)
+    CellReview(root, suggestion=suggestion)
     root.mainloop()
 
 
