@@ -17,6 +17,7 @@ import gspread
 
 from . import compact
 from .formula import dependencies, normalize_formula
+from .progress import Progress
 
 READONLY = "https://www.googleapis.com/auth/spreadsheets.readonly"
 META_FIELDS = "properties(title),namedRanges(name,range),sheets(properties(sheetId,title,index,hidden,sheetType,gridProperties(rowCount,columnCount,frozenRowCount,frozenColumnCount)),conditionalFormats)"
@@ -180,14 +181,18 @@ def formula_groups(sheet, rows):
     return links, dynamic
 
 
-def inspect_one(client, spreadsheet_id, args):
+def inspect_one(client, spreadsheet_id, args, progress=None):
     meta = fetch(client, spreadsheet_id, META_FIELDS)
+    if progress:
+        progress.begin([info["properties"].get("gridProperties", {}).get("rowCount", 1) for info in meta.get("sheets", [])])
     result = {"spreadsheet_id": spreadsheet_id, "title": meta.get("properties", {}).get("title"),
               "named_ranges": meta.get("namedRanges", []), "sheets": []}
     imports = set()
-    for info in meta.get("sheets", []):
+    for number, info in enumerate(meta.get("sheets", [])):
         props = info["properties"]
         grid = props.get("gridProperties", {})
+        if progress:
+            progress.sheet(number, props.get("title", ""))
         sheet = {"properties": props, "conditional_formats": mask_settings(info.get("conditionalFormats", []), args.include_setting_values),
                  "data_validations": [], "dependencies": [], "dynamic_references": []}
         rows = []
@@ -375,22 +380,27 @@ def main(argv=None, prog=None):
     allowed = set(args.follow_id)
     visited = set()
     result = {"extracted_at_utc": datetime.now(timezone.utc).isoformat(), "spreadsheets": [], "unfollowed_import_ids": []}
-    while pending:
-        spreadsheet_id = pending.popleft()
-        if spreadsheet_id in visited:
-            continue
-        visited.add(spreadsheet_id)
-        try:
-            data, imports = inspect_one(client, spreadsheet_id, args)
-        except Exception as exc:
-            if spreadsheet_id == args.spreadsheet_id:
-                raise
-            result.setdefault("failed_imports", []).append({"spreadsheet_id": spreadsheet_id, "error": type(exc).__name__})
-            continue
-        result["spreadsheets"].append(data)
-        pending.extend(sorted((imports & allowed) - visited))
-        result["unfollowed_import_ids"].extend(sorted(imports - allowed - visited))
-        args.header = []
+    progress, finished = Progress(), False
+    try:
+        while pending:
+            spreadsheet_id = pending.popleft()
+            if spreadsheet_id in visited:
+                continue
+            visited.add(spreadsheet_id)
+            try:
+                data, imports = inspect_one(client, spreadsheet_id, args, progress)
+            except Exception as exc:
+                if spreadsheet_id == args.spreadsheet_id:
+                    raise
+                result.setdefault("failed_imports", []).append({"spreadsheet_id": spreadsheet_id, "error": type(exc).__name__})
+                continue
+            result["spreadsheets"].append(data)
+            pending.extend(sorted((imports & allowed) - visited))
+            result["unfollowed_import_ids"].extend(sorted(imports - allowed - visited))
+            args.header = []
+        finished = True
+    finally:
+        progress.close(finished)
     result["unfollowed_import_ids"] = sorted(set(result["unfollowed_import_ids"]) - visited)
     if reviewed_cells is not None:
         result["reviewed_cells"] = reviewed_cells

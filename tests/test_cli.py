@@ -63,6 +63,13 @@ class OutputOptionTest(unittest.TestCase):
         self.assertEqual(document["spreadsheets"][0]["title"], "対象")
         self.assertIn("structure.json", err)
 
+    def test_progress_is_two_short_lines_when_not_at_a_terminal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            code, out, err = self.run_structure("-o", str(Path(directory) / "structure.json"))
+        lines = [line for line in err.splitlines() if line.startswith(("取得開始", "完了"))]
+        self.assertEqual((code, out, len(lines)), (0, "", 2))
+        self.assertNotIn("\r", err)
+
     def test_existing_output_file_is_never_overwritten(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "structure.json"
