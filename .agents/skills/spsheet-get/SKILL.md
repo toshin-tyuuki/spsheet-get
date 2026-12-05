@@ -21,7 +21,7 @@ uv run --locked --no-sync spsheet-get structure SPREADSHEET_ID -o output/structu
 uv run --project PATH_TO_SPSHEET_GET --locked --no-sync spsheet-get structure SPREADSHEET_ID -o output/structure.json
 ```
 
-`-o` は新しいファイルへ保存し，既存のファイルは上書きしない．保存したJSONは，人が示したときに限って読む．
+`-o` は新しいファイルへ保存し，既存のファイルは上書きしない．既定のオプションで保存したJSONは，AIが読んで分析してよい．`--header` や `--reviewed-cells` を含み得る他のJSONは，人が示したものだけを読む．出どころが分からないJSONは，読む前に `uv run --locked --no-sync spsheet-get check FILE` で確かめる．値は表示されず，「既定出力」と判定されたものは読んでよい．判定は見出し・承認済みセル・参照先の追加取得・未知の項目の有無という構造だけを見ており，内容の安全性は保証しない．
 
 `spsheet-get` は作業ディレクトリを `sys.path` に加えずに起動する．作業ディレクトリ内の `gspread.py` などに依存モジュールを差し替えられ，認証情報を読める状態で任意のコードが実行されるのを防ぐ．`python -m spsheet_get.…` で実行する場合は，必ず `python -P` を付ける．
 

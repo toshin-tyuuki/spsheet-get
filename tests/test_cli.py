@@ -31,10 +31,10 @@ class DispatchTest(unittest.TestCase):
                 self.assertEqual((code, out), (2, ""))
                 self.assertIn("review-output", err)
 
-    def test_help_lists_the_three_commands(self):
+    def test_help_lists_every_command(self):
         code, out, _ = run_cli("--help")
         self.assertEqual(code, 0)
-        for name in ("structure", "review-cells", "review-output"):
+        for name in ("structure", "review-cells", "review-output", "check"):
             self.assertIn(name, out)
 
     def test_review_output_is_reachable_through_the_entry_point(self):

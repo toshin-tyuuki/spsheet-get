@@ -8,6 +8,7 @@ commands:
   structure      Extract formulas and structure from a spreadsheet (JSON)
   review-cells   Open the screen where a person chooses cell values to share
   review-output  Summarise what a saved JSON would disclose, before handing it to an AI
+  check          Say whether a saved JSON is a default structure output (shows no content)
 
 Run 'spsheet-get <command> --help' for the options of a command.
 """
@@ -30,6 +31,9 @@ def main(argv=None) -> int:
     if command == "review-output":
         from . import review_output
         return review_output.main(rest, prog)
+    if command == "check":
+        from . import check
+        return check.main(rest, prog)
     print(f"spsheet-get: unknown command '{command}'\n\n{USAGE}", end="", file=sys.stderr)
     return 2
 

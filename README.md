@@ -13,7 +13,7 @@ uv sync --locked
 uv run --locked --no-sync spsheet-get structure スプレッドシートID -o output/structure.json
 ```
 
-`spsheet-get` には3つのコマンドがある．`structure` は数式・構造の抽出，`review-cells` は人がセルを選ぶ画面，`review-output` はJSONを渡す前の確認である．各コマンドは `--help` でオプションを確認できる．
+`spsheet-get` には4つのコマンドがある．`structure` は数式・構造の抽出，`review-cells` は人がセルを選ぶ画面，`review-output` はJSONを渡す前の確認，`check` は保存したJSONが既定出力かどうかの判定（値は表示しない）である．各コマンドは `--help` でオプションを確認できる．
 
 `-o` は新しいファイルへ保存し，既存のファイルは上書きしない．親フォルダは自動で作る．省略すると標準出力へ出す．
 
