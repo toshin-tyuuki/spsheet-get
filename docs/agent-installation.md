@@ -6,20 +6,10 @@ spsheet-getをCodex，Claude Code，Antigravityで使うための手順．スキ
 
 リポジトリを保存し，ターミナルでそのフォルダに移動する．WindowsではPowerShell，macOS・Linuxではシェルを使う．uvが未導入なら，人が[uv公式のインストール手順](https://docs.astral.sh/uv/getting-started/installation/)に従って導入する．インストール用スクリプトのダウンロードや実行をAIに任せない．
 
-Windows：
-
-```powershell
-cd "C:\path\to\spsheet-get"
+```text
+cd リポジトリのパス
 uv sync --locked
-uv run --locked --no-sync python -P -m spsheet_get.structure --help
-```
-
-macOS・Linux：
-
-```sh
-cd "/path/to/spsheet-get"
-uv sync --locked
-uv run --locked --no-sync python -P -m spsheet_get.structure --help
+uv run --locked --no-sync spsheet-get structure --help
 ```
 
 `uv sync --locked` はロックファイルに沿って実行環境を準備し，`--help` はSheetsに接続しない．認証設定とシートの共有方法は[はじめての使い方](getting-started.md)を参照する．

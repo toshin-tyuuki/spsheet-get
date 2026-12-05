@@ -339,20 +339,29 @@ def reject_json_constant(_value):
     raise ValueError("non-standard JSON constant")
 
 
-def main():
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8")
-    parser = argparse.ArgumentParser(description="Extract spreadsheet structure without fetching ordinary cell data.")
+def build_parser(prog=None):
+    parser = argparse.ArgumentParser(prog=prog, description="Extract spreadsheet structure without fetching ordinary cell data.")
     parser.add_argument("spreadsheet_id")
+    parser.add_argument("-o", "--output", metavar="PATH", help="Write the JSON to this new file (parent folders are created; an existing file is never overwritten). Default: standard output")
     parser.add_argument("--header", action="append", default=[], help="Explicit A1 header range, for the root spreadsheet only")
     parser.add_argument("--follow-id", action="append", default=[], help="Explicitly authorize following this IMPORTRANGE ID (repeatable)")
     parser.add_argument("--chunk-rows", type=int, help="Always read this many rows per API request; default is one request per sheet with fallback to 500-row chunks")
     parser.add_argument("--include-setting-values", action="store_true", help="Include literal input/format rule values")
     parser.add_argument("--mask-ids", action="store_true", help="Mask spreadsheet IDs in output")
     parser.add_argument("--reviewed-cells", help="Merge a human-reviewed cell JSON file; does not fetch these cells")
-    args = parser.parse_args()
+    return parser
+
+
+def main(argv=None, prog=None):
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    parser = build_parser(prog)
+    args = parser.parse_args(argv)
     if (args.chunk_rows is not None and args.chunk_rows < 1) or any(not ID.fullmatch(i) for i in [args.spreadsheet_id, *args.follow_id]):
         parser.error("spreadsheet IDs or chunk size are invalid")
+    output_path = Path(args.output) if args.output else None
+    if output_path is not None and output_path.exists():
+        parser.error(f"output file already exists: {output_path}")
     reviewed_cells = load_reviewed_cells(Path(args.reviewed_cells), args.spreadsheet_id) if args.reviewed_cells else None
     client = gspread.service_account(scopes=[READONLY])
     pending = deque([args.spreadsheet_id])
@@ -380,8 +389,18 @@ def main():
         result["reviewed_cells"] = reviewed_cells
     if args.mask_ids:
         result = mask_ids(result)
-    json.dump(result, sys.stdout, ensure_ascii=False, indent=2)
-    print()
+    if output_path is None:
+        json.dump(result, sys.stdout, ensure_ascii=False, indent=2)
+        print()
+        return
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with output_path.open("x", encoding="utf-8", newline="\n") as handle:
+            json.dump(result, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+    except FileExistsError:
+        parser.error(f"output file already exists: {output_path}")
+    print(f"Saved: {output_path}", file=sys.stderr)
 
 
 def failure_summary(exc: Exception) -> str:
@@ -390,9 +409,15 @@ def failure_summary(exc: Exception) -> str:
     return f"Extraction failed: {type(exc).__name__}{http_status}"
 
 
-if __name__ == "__main__":
+def run(argv=None, prog=None) -> int:
+    """Run main() and report a failure as a short message and exit code 1."""
     try:
-        main()
+        main(argv, prog)
     except Exception as exc:
         print(failure_summary(exc), file=sys.stderr)
-        sys.exit(1)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(run())

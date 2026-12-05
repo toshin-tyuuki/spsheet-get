@@ -196,9 +196,9 @@ class PureHelperTest(unittest.TestCase):
                 write_payload(destination, {"spreadsheet_id": SID, "cells": [1]})
             self.assertEqual(json.loads(destination.read_text(encoding="utf-8"))["cells"], [])
             command = follow_up_command(SID, destination)
-            self.assertIn("python -P -m spsheet_get.structure", command)
+            self.assertIn("spsheet-get structure", command)
             self.assertIn(f'--reviewed-cells "{destination}"', command)
-            self.assertIn(f'> "{destination.with_name("structure-reviewed.json")}"', command)
+            self.assertIn(f'-o "{destination.with_name("structure-reviewed.json")}"', command)
 
 
 def string(sheet, a1, value):

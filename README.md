@@ -6,18 +6,22 @@ Googleスプレッドシート全体の構成・数式・エラー種別・入�
 
 AIによる操作は [AGENTS.md](AGENTS.md) に従う．通常のセル値など取得・開示の範囲を広げる操作は人が行う．同じOSアカウントでは，このルールによる抑止は技術的なアクセス制御ではない．
 
-以下はWindowsのPowerShell 7で実行する例である．
+コマンドはWindows（PowerShell）とmacOS・Linuxで共通である．
 
-```powershell
+```text
 uv sync --locked
-uv run --locked --no-sync python -P -m spsheet_get.structure スプレッドシートID > structure.json
+uv run --locked --no-sync spsheet-get structure スプレッドシートID -o output/structure.json
 ```
 
-`-P` は作業ディレクトリを `sys.path` に加えない指定で，作業ディレクトリ内の `gspread.py` などによる依存モジュールの差し替えを防ぐ．付けたまま実行する．
+`spsheet-get` には3つのコマンドがある．`structure` は数式・構造の抽出，`review-cells` は人がセルを選ぶ画面，`review-output` はJSONを渡す前の確認である．各コマンドは `--help` でオプションを確認できる．
+
+`-o` は新しいファイルへ保存し，既存のファイルは上書きしない．親フォルダは自動で作る．省略すると標準出力へ出す．
 
 1万文字を超える数式は解析せず，`formula_analysis_issues` に `formula_too_long` として記録する．
 
-失敗時は例外型と取得できたHTTP statusを標準エラーに表示する．レスポンス本文やURLは表示しない．
+失敗時は例外型と取得できたHTTP statusを標準エラーに表示し，終了コード1で終わる．レスポンス本文やURLは表示しない．
+
+`spsheet-get` は，作業ディレクトリを `sys.path` に加えない起動方法である．作業ディレクトリ内の `gspread.py` などによる依存モジュールの差し替えが起きない．`python -m spsheet_get.structure` のようにモジュールとして実行する場合は，`python -P` を付ける．
 
 ## 認証
 
@@ -41,13 +45,8 @@ uv run --locked --no-sync python -P -m spsheet_get.structure スプレッドシ�
 
 `--header` は繰り返し指定できる．例えば2枚のシートの見出しを含める場合は，次のようにする．スプレッドシート全体の数式・構造も同時に取得する．
 
-```powershell
-New-Item -ItemType Directory -Path output -Force | Out-Null
-$OutputPath = "output/structure-with-headers.json"
-if (Test-Path $OutputPath) { throw "出力先が既にあります: $OutputPath" }
-uv run --locked --no-sync python -P -m spsheet_get.structure "スプレッドシートID" `
-  --header "'Sheet1'!A1:D1" `
-  --header "'別シート'!A1:D1" > $OutputPath
+```text
+uv run --locked --no-sync spsheet-get structure スプレッドシートID --header "'Sheet1'!A1:D1" --header "'別シート'!A1:D1" -o output/structure-with-headers.json
 ```
 
 `--header` が値を追加取得するのは指定した範囲だけで，文字列型に限る．数値・真偽値の見出しも含めたい場合や，範囲内のセルを見て選びたい場合は，次の確認画面を使う．出力JSONには選択値が入るため，まず人が内容を確認し，AIに渡す前に不要な値がないか確かめる．シート名，数式中の文字列やURL，スプレッドシートIDも出力に含まれることがある．
@@ -56,8 +55,8 @@ uv run --locked --no-sync python -P -m spsheet_get.structure "スプレッドシ
 
 見出しを探す場合など，通常のセル値を確認したいときに使う画面である．人が次のコマンドを実行できる．AIに起動を依頼することもできるが，その後の入力・確認・選択・保存は人が行う．
 
-```powershell
-uv run --locked --no-sync python -P -m spsheet_get.review_cells
+```text
+uv run --locked --no-sync spsheet-get review-cells
 ```
 
 スプレッドシートのIDまたはURLを貼り付けると，シート一覧が左に並び，最初のシートの先頭部分（最大10列×20行ほど）が表に表示される．シート名をクリックするだけで別のシートに切り替わり，選択は切り替えても保持される．
@@ -69,8 +68,8 @@ uv run --locked --no-sync python -P -m spsheet_get.review_cells
 
 承認済みファイルを構造出力に含めるには，次を実行する．AIは人が確認・承認したファイルのみを利用する．同じスプレッドシートIDに対して取り込み，このオプション自体はセル値を追加取得しない．
 
-```powershell
-uv run --locked --no-sync python -P -m spsheet_get.structure スプレッドシートID --reviewed-cells output/reviewed-cells.json > output/structure-reviewed.json
+```text
+uv run --locked --no-sync spsheet-get structure スプレッドシートID --reviewed-cells output/reviewed-cells.json -o output/structure-reviewed.json
 ```
 
 保存先のJSONには選んだセルの値が含まれる．構造出力とともに共有先を確認し，既存ファイルを上書きしない．
@@ -79,8 +78,8 @@ uv run --locked --no-sync python -P -m spsheet_get.structure スプレッドシ�
 
 出力JSONを人がAIへ手で渡す前に，含まれるシート由来の文字列を一覧で確認できる．ファイルを読むだけで，Sheetsへは接続しない．
 
-```powershell
-uv run --locked --no-sync python -P -m spsheet_get.review_output output/structure.json
+```text
+uv run --locked --no-sync spsheet-get review-output output/structure.json
 ```
 
 - 文書名，シート名，名前付き範囲，数式内の文字列，入力規則・条件付き書式の値，見出し，承認済みセル値，IDを出どころ別に並べる．繰り返し現れる値は回数と場所をまとめる．

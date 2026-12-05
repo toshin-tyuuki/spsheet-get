@@ -8,6 +8,7 @@ until the person confirms the exact list of values on a final screen.
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import queue
@@ -471,8 +472,8 @@ def write_payload(destination: str | Path, payload: dict) -> None:
 def follow_up_command(spreadsheet_id: str, saved: Path) -> str:
     result = saved.with_name(f"structure-{saved.name}")
     return (
-        f'uv run --locked --no-sync python -P -m spsheet_get.structure {spreadsheet_id} '
-        f'--reviewed-cells "{saved}" > "{result}"'
+        f'uv run --locked --no-sync spsheet-get structure {spreadsheet_id} '
+        f'--reviewed-cells "{saved}" -o "{result}"'
     )
 
 
@@ -1280,7 +1281,8 @@ class CellReview:
         self.root.destroy()
 
 
-def main() -> None:
+def main(argv=None, prog=None) -> None:
+    argparse.ArgumentParser(prog=prog, description="Open the review screen for choosing cell values to share.").parse_args(argv)
     root = tk.Tk()
     CellReview(root)
     root.mainloop()

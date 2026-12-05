@@ -1,0 +1,84 @@
+import io
+import json
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+from spsheet_get import cli
+from spsheet_get import structure as s
+from test_structure import FakeHTTP
+
+SID = "abcdefghijklmnopqrstuv"
+
+
+def run_cli(*argv):
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        try:
+            code = cli.main(list(argv))
+        except SystemExit as exc:  # argparse errors
+            code = exc.code
+    return code, out.getvalue(), err.getvalue()
+
+
+class DispatchTest(unittest.TestCase):
+    def test_no_command_and_unknown_command_show_usage_with_exit_code_2(self):
+        for argv in ((), ("nothing",)):
+            with self.subTest(argv=argv):
+                code, out, err = run_cli(*argv)
+                self.assertEqual((code, out), (2, ""))
+                self.assertIn("review-output", err)
+
+    def test_help_lists_the_three_commands(self):
+        code, out, _ = run_cli("--help")
+        self.assertEqual(code, 0)
+        for name in ("structure", "review-cells", "review-output"):
+            self.assertIn(name, out)
+
+    def test_review_output_is_reachable_through_the_entry_point(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "structure.json"
+            path.write_text(json.dumps({"spreadsheets": []}), encoding="utf-8")
+            code, out, _ = run_cli("review-output", str(path))
+        self.assertEqual(code, 0)
+        self.assertIn("見つからなかった", out)
+
+
+class OutputOptionTest(unittest.TestCase):
+    def run_structure(self, *extra):
+        client = type("Client", (), {"http_client": FakeHTTP()})()
+        with mock.patch.object(s.gspread, "service_account", return_value=client):
+            return run_cli("structure", SID, *extra)
+
+    def test_output_creates_parent_folders_and_writes_utf8_json(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "nested" / "structure.json"
+            code, out, err = self.run_structure("-o", str(path))
+            document = json.loads(path.read_bytes().decode("utf-8"))
+        self.assertEqual((code, out), (0, ""))
+        self.assertEqual(document["spreadsheets"][0]["title"], "対象")
+        self.assertIn("structure.json", err)
+
+    def test_existing_output_file_is_never_overwritten(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "structure.json"
+            path.write_text("keep", encoding="utf-8")
+            code, _, err = self.run_structure("--output", str(path))
+            self.assertEqual(path.read_text(encoding="utf-8"), "keep")
+        self.assertEqual(code, 2)
+        self.assertIn("already exists", err)
+
+    def test_failed_extraction_leaves_no_file_and_exits_with_1(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "structure.json"
+            with mock.patch.object(s.gspread, "service_account", side_effect=RuntimeError("boom")):
+                code, _, err = run_cli("structure", SID, "-o", str(path))
+            self.assertFalse(path.exists())
+        self.assertEqual(code, 1)
+        self.assertIn("Extraction failed: RuntimeError", err)
+
+
+if __name__ == "__main__":
+    unittest.main()

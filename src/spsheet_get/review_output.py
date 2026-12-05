@@ -295,17 +295,17 @@ def load(path: Path) -> dict:
     except OSError as exc:
         raise ValueError(f"ファイルを開けない（{type(exc).__name__}）") from exc
     if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
-        raise ValueError("UTF-16のファイルである．Windows PowerShell 5.1のリダイレクトで作ると起きる．PowerShell 7で作り直す")
+        raise ValueError("UTF-16のファイルである．Windows PowerShell 5.1のリダイレクトで作ると起きる．`structure -o` で作り直す")
     try:
         return json.loads(raw.decode("utf-8-sig"))
     except (UnicodeError, json.JSONDecodeError) as exc:
         raise ValueError("UTF-8のJSONとして読めない") from exc
 
 
-def main(argv=None) -> int:
+def main(argv=None, prog=None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
-    parser = argparse.ArgumentParser(description="Summarise what a structure JSON would disclose.")
+    parser = argparse.ArgumentParser(prog=prog, description="Summarise what a structure JSON would disclose.")
     parser.add_argument("path", help="structure JSON (optionally with reviewed cells)")
     parser.add_argument("--limit", type=int, default=40, help="items shown per section (default 40)")
     parser.add_argument("--all", action="store_true", help="show every item")
