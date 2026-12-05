@@ -150,9 +150,10 @@ Claude Codeでは，このリポジトリの [.claude/settings.json](../.claude/
 - **`--header`・`--follow-id`**: これらを含むコマンドをBashとPowerShellで拒否する．実際にClaude Codeで，無害な `Write-Output "probe --header"` が拒否されることを確認した．
 - **承認データ**: `output/reviewed-cells*.json` をAIのファイルツールが編集できないようにする．人が確認画面から保存するのは影響を受けない．
 - **限界**: Bashの拒否規則は，コマンドの書き方に依存する．`sh -c '…'` や別名経由の実行は止められない場合がある．ReadとEditの拒否規則は，組み込みのファイルツールと一部のコマンドにだけ効き，完全な遮断ではない．ユーザーのホーム以外の場所に鍵を置く場合は，その場所をReadの拒否に追加する．
-- 構文と最新の仕様は，[Claude Codeの権限設定](https://code.claude.com/docs/en/permissions)で確認する．
-- 確実に防ぐには，AIの実行環境と鍵を別のOSアカウントやコンテナに分ける必要がある．この設定は，うっかりの実行を減らす補強である．
-- Codex・Antigravityなど他のツールには，このリポジトリから配布できる同等の設定がない．各ツールの権限機能を確認する．
+- **他のツール**: Codex・Antigravityなどには，このリポジトリから配布できる同等の設定がない．各ツールの権限機能を確認する．
+- **確実に防ぐには**: AIの実行環境と鍵を別のOSアカウントやコンテナに分ける．この設定は，うっかりの実行を減らす補強である．
+
+構文と最新の仕様は[Claude Codeの権限設定](https://code.claude.com/docs/en/permissions)を参照する．
 
 ## 参考
 

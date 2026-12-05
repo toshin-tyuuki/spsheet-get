@@ -1,0 +1,217 @@
+import argparse
+import io
+import json
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+
+from spsheet_get import formula
+from spsheet_get import review_output as ro
+from spsheet_get import structure as s
+
+SID = "abcdefghijklmnopqrstuvwxyz0123456789ABCD"
+OTHER = "ZYXWVUTSRQPONMLKJIHGFEDCBA9876543210zyxw"
+
+
+class RichHTTP:
+    """Synthetic Sheets responses covering formulas, rules, conditional formats and IMPORTRANGE."""
+
+    def fetch_sheet_metadata(self, spreadsheet_id, params):
+        fields = params["fields"]
+        if fields == s.META_FIELDS:
+            return {
+                "properties": {"title": "評価表_サンプル"},
+                "namedRanges": [{"name": "対象者リスト", "range": {"sheetId": 1}}],
+                "sheets": [
+                    {"properties": {"sheetId": 1, "title": "名簿", "gridProperties": {"rowCount": 3, "columnCount": 3}},
+                     "conditionalFormats": [{
+                         "ranges": [{"sheetId": 1}],
+                         "booleanRule": {"condition": {"type": "TEXT_EQ", "values": [{"userEnteredValue": "サンプル花子"}]},
+                                         "format": {"textFormat": {"bold": True}}},
+                     }]},
+                    {"properties": {"sheetId": 2, "title": "評価_山田", "gridProperties": {"rowCount": 2, "columnCount": 2}},
+                     "conditionalFormats": []},
+                ],
+            }
+        if fields == s.GRID_FIELDS:
+            sheet_title = params["ranges"].split("!")[0].strip("'")
+            if sheet_title == "名簿":
+                rows = [
+                    {"values": [
+                        {"userEnteredValue": {"formulaValue": '=IF(A2="サンプル太郎","要面談","")'}},
+                        {"dataValidation": {"condition": {"type": "ONE_OF_LIST", "values": [
+                            {"userEnteredValue": "合格"}, {"userEnteredValue": "不合格"}]}}},
+                        {"userEnteredValue": {"formulaValue": f'=IMPORTRANGE("https://docs.google.com/spreadsheets/d/{OTHER}","A1")'}},
+                    ]},
+                    {"values": [
+                        {"userEnteredValue": {"formulaValue": '=IF(A3="サンプル太郎","要面談","")'}},
+                        {"userEnteredValue": {"formulaValue": '=\'評価_山田\'!B1&"taro@example.com"'}},
+                    ]},
+                ]
+            else:
+                rows = [{"values": [{"userEnteredValue": {"formulaValue": '=VLOOKUP("090-1234-5678",A:B,2,FALSE)'}}]}]
+            return {"sheets": [{"data": [{"rowData": rows}]}]}
+        raise AssertionError(fields)
+
+
+def real_structure_output():
+    client = type("Client", (), {"http_client": RichHTTP()})()
+    args = argparse.Namespace(chunk_rows=None, include_setting_values=False, header=[])
+    data, imports = s.inspect_one(client, SID, args)
+    return {"extracted_at_utc": "2026-12-05T00:00:00+00:00", "spreadsheets": [data],
+            "unfollowed_import_ids": sorted(imports)}
+
+
+class FormulaHelpersTest(unittest.TestCase):
+    def test_string_literals_unescape_and_skip_references(self):
+        self.assertEqual(formula.string_literals('=IF(A1="x""y","a","")&Sheet1!B2'), ['x"y', "a", ""])
+        self.assertEqual(formula.string_literals("=SUM(A1:B2)"), [])
+
+    def test_unterminated_literal_is_detected(self):
+        self.assertTrue(formula.has_unterminated_literal('=IF(A1,"山田'))
+        self.assertFalse(formula.has_unterminated_literal('=IF(A1,"山田")'))
+
+
+class CollectTest(unittest.TestCase):
+    def setUp(self):
+        self.report = ro.collect(real_structure_output())
+
+    def texts(self, category):
+        return set(self.report.entries[category])
+
+    def test_every_kind_of_sheet_text_in_a_real_structure_output_is_found(self):
+        self.assertEqual(self.texts("title"), {"評価表_サンプル"})
+        self.assertEqual(self.texts("named_range"), {"対象者リスト"})
+        self.assertEqual(self.texts("sheet"), {"名簿", "評価_山田"})
+        self.assertEqual(self.texts("validation"), {"合格", "不合格"})
+        self.assertEqual(self.texts("format"), {"サンプル花子"})
+        self.assertIn("サンプル太郎", self.texts("literal"))
+        self.assertIn("taro@example.com", self.texts("literal"))
+        self.assertIn("090-1234-5678", self.texts("literal"))
+        self.assertIn(OTHER, self.texts("id"))
+        self.assertEqual(self.report.unknown, [])
+
+    def test_identical_literals_are_counted_and_located(self):
+        entry = self.report.entries["literal"]["サンプル太郎"]
+        self.assertEqual(entry.count, 2)  # two cells share one normalised pattern or appear in two patterns
+        self.assertTrue(entry.locations[0].startswith("名簿!"))
+
+    def test_personal_data_is_flagged(self):
+        self.assertEqual(ro.flags_for("taro@example.com"), ["メール"])
+        self.assertEqual(ro.flags_for("090-1234-5678"), ["電話番号らしい"])
+        self.assertIn("電話番号らしい", ro.flags_for("0312345678"))
+        self.assertIn("長い数字列", ro.flags_for("123456789012"))
+        self.assertIn("URL", ro.flags_for("see https://example.com"))
+        self.assertEqual(ro.flags_for("合格"), [])
+
+    def test_reviewed_cells_headers_and_unparsed_formulas_are_listed(self):
+        document = real_structure_output()
+        document["spreadsheets"][0]["headers"] = [{"sheet": "名簿", "cell": "A1", "value": "氏名"}]
+        document["spreadsheets"][0]["sheets"][0]["formulas"].append(
+            {"formula": '=IF(A1,"途中の山田', "normalized": "UNPARSED", "count": 1, "ranges": ["Z9"]})
+        document["reviewed_cells"] = [
+            {"sheet": "名簿", "cell": "A2", "source": "input", "value_type": "string", "value": "〈仮名1〉", "display_value": "〈仮名1〉"},
+            {"sheet": "名簿", "cell": "B2", "source": "input", "value_type": "number", "value": 85, "display_value": "85"},
+        ]
+        report = ro.collect(document)
+        self.assertEqual(set(report.entries["header"]), {"氏名"})
+        self.assertIn('=IF(A1,"途中の山田', report.entries["unparsed"])
+        self.assertEqual(len(report.reviewed), 2)
+        text = ro.render(report)
+        self.assertIn("うち仮名 1 件", text)
+        self.assertIn("名簿!B2  number  85", text)
+
+    def test_unknown_fields_are_reported_rather_than_silently_ignored(self):
+        document = real_structure_output()
+        document["new_top_level"] = {"secret": "x"}
+        document["spreadsheets"][0]["owner_notes"] = "メモ"
+        document["spreadsheets"][0]["sheets"][0]["comments"] = ["山田さんへ"]
+        report = ro.collect(document)
+        self.assertEqual(set(report.unknown), {"最上位の項目 new_top_level", "スプレッドシート内の項目 owner_notes", "シート内の項目 comments"})
+        self.assertIn("知らない項目", ro.render(report))
+
+    def test_unlisted_rule_text_lands_in_other(self):
+        document = real_structure_output()
+        document["spreadsheets"][0]["sheets"][0]["data_validations"].append(
+            {"rule": {"condition": {"type": "CUSTOM", "note": "個人メモ"}}, "ranges": ["C1"]})
+        self.assertEqual(set(ro.collect(document).entries["other"]), {"個人メモ"})
+
+    def test_rule_formulas_contribute_their_string_literals(self):
+        document = real_structure_output()
+        document["spreadsheets"][0]["sheets"][1]["data_validations"].append(
+            {"rule": {"condition": {"type": "CUSTOM_FORMULA", "values": [{"userEnteredValue": '=A1="サンプル次郎"'}]}}, "ranges": ["A1"]})
+        self.assertIn("サンプル次郎", ro.collect(document).entries["validation"])
+
+    def test_rejects_documents_that_are_not_structure_output(self):
+        for document in ([], {}, {"spreadsheets": "x"}):
+            with self.subTest(document=document), self.assertRaises(ValueError):
+                ro.collect(document)
+
+
+class RenderTest(unittest.TestCase):
+    def test_summary_lists_flagged_values_first_and_every_category(self):
+        text = ro.render(ro.collect(real_structure_output()), source="structure.json", size=2048)
+        self.assertLess(text.index("個人情報の可能性"), text.index("--- 数式内の文字列"))
+        for expected in ("structure.json", "評価表_サンプル", "対象者リスト", '"サンプル太郎" ×2', "合格", "サンプル花子",
+                         "taro@example.com", "090-1234-5678", OTHER, "メール", "電話番号らしい"):
+            self.assertIn(expected, text)
+        self.assertIn("保証ではない", text)
+        flagged_section = text[text.index("個人情報の可能性"):text.index("--- 文書名")]
+        self.assertNotIn("[スプレッドシートID]", flagged_section)  # IDs are listed, but not flagged as personal data
+
+    def test_limit_truncates_and_all_shows_everything(self):
+        document = real_structure_output()
+        document["spreadsheets"][0]["sheets"][0]["data_validations"].append(
+            {"rule": {"condition": {"values": [{"userEnteredValue": f"値{i:03d}"} for i in range(60)]}}, "ranges": ["A1"]})
+        report = ro.collect(document)
+        limited = ro.render(report, limit=5)
+        self.assertIn("ほか", limited)
+        self.assertNotIn("値059", limited)
+        self.assertIn("値059", ro.render(report, show_all=True))
+
+    def test_long_text_is_shortened_in_the_listing(self):
+        document = real_structure_output()
+        document["spreadsheets"][0]["title"] = "長い" * 200
+        text = ro.render(ro.collect(document))
+        self.assertNotIn("長い" * 100, text)
+        self.assertIn("…", text)
+
+    def test_empty_structure_says_nothing_was_found(self):
+        text = ro.render(ro.collect({"spreadsheets": []}))
+        self.assertIn("見つからなかった", text)
+
+
+class CommandTest(unittest.TestCase):
+    def run_main(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = ro.main(list(argv))
+        return code, out.getvalue(), err.getvalue()
+
+    def test_reads_a_file_and_prints_the_summary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "structure.json"
+            path.write_text(json.dumps(real_structure_output(), ensure_ascii=False), encoding="utf-8")
+            code, out, err = self.run_main(str(path))
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("サンプル太郎", out)
+
+    def test_errors_are_short_and_never_echo_file_content(self):
+        with tempfile.TemporaryDirectory() as directory:
+            broken = Path(directory) / "broken.json"
+            broken.write_text('{"spreadsheets": [ "山田の秘密', encoding="utf-8")
+            utf16 = Path(directory) / "utf16.json"
+            utf16.write_text(json.dumps(real_structure_output()), encoding="utf-16")
+            wrong = Path(directory) / "wrong.json"
+            wrong.write_text("[1, 2]", encoding="utf-8")
+            for path, hint in ((broken, "読めない"), (utf16, "UTF-16"), (wrong, "構造出力"), (Path(directory) / "none.json", "開けない")):
+                with self.subTest(path=path.name):
+                    code, out, err = self.run_main(str(path))
+                    self.assertEqual((code, out), (2, ""))
+                    self.assertIn(hint, err)
+                    self.assertNotIn("山田の秘密", err)
+
+
+if __name__ == "__main__":
+    unittest.main()

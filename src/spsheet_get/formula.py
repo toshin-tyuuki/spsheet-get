@@ -119,6 +119,16 @@ def _scan_formula(formula: str) -> tuple[str, list[str]]:
     return masked, sorted(warnings)
 
 
+def string_literals(formula: str) -> list[str]:
+    """The text of every double-quoted literal, unescaped. Nothing else is interpreted."""
+    return [match.group(0)[1:-1].replace('""', '"') for match in _STRING_RE.finditer(formula)]
+
+
+def has_unterminated_literal(formula: str) -> bool:
+    """True when a double quote is left over after removing every complete literal."""
+    return '"' in _STRING_RE.sub("", formula)
+
+
 def _replace_strings(formula: str, replacement) -> str:
     return _STRING_RE.sub(lambda match: replacement(match.group(0)), formula)
 

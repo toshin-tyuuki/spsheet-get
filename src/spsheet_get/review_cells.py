@@ -843,7 +843,7 @@ class ConfirmDialog(tk.Toplevel):
         ttk.Button(buttons, text="戻って選び直す", command=self._cancel).pack(side="right", padx=8)
         ttk.Label(
             frame, wraplength=800, justify="left",
-            text=(f"次の {len(candidates)} 件の値が，AIへ渡すJSONに含まれる．ここにない値は含まれない．"
+            text=(f"次の {len(candidates)} 件の値が，AIへ渡すJSONに含まれる．"
                   + (f"うち {masked_count} 件は〈仮名n〉に置き換え済みで，元の値は保存されない．" if masked_count else "")
                   + "内容を確認してから保存する．"),
         ).pack(side="top", anchor="w", pady=(0, 8))
@@ -967,7 +967,7 @@ class CellReview:
         self.load_button.pack(side="left", padx=(10, 0))
         self.hint = ttk.Label(
             outer, style="Hint.TLabel", justify="left",
-            text="表示した値はこのPCに取得されるだけで，AIには渡らない．AIへ渡るのは，選んで保存したセルの値だけである．",
+            text="表示した値はこのPCで見るだけである．AIへ渡る値は，選んで保存したセルに限る．",
         )
         self.hint.pack(side="top", fill="x", pady=(6, 8))
         outer.bind("<Configure>", lambda e: self.hint.configure(wraplength=max(300, e.width - 40)))

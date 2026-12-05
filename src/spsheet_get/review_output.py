@@ -1,0 +1,326 @@
+"""A readable summary of what a structure JSON would disclose.
+
+For a person to read before handing the JSON to an AI by hand. It reads one
+local file: no network access, no credentials. Everything that came from the
+sheet as text (strings inside formulas, sheet names, rule values, headers,
+chosen cell values, IDs) is listed by where it came from, with anything that
+looks like personal data flagged. Numbers and cell references in the file are
+structure, not content, and are not listed.
+
+The summary is a reading aid, not a guarantee: a field this tool does not know
+is reported as such, and the JSON itself remains the source of truth.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from . import formula as formula_tools
+
+MAX_FILE_BYTES = 200_000_000
+
+CATEGORIES = (
+    ("title", "文書名"),
+    ("sheet", "シート名"),
+    ("named_range", "名前付き範囲の名前"),
+    ("literal", "数式内の文字列"),
+    ("unparsed", "解析できなかった数式（全文）"),
+    ("validation", "入力規則の値"),
+    ("format", "条件付き書式の値"),
+    ("header", "見出し（人が指定した範囲の値）"),
+    ("id", "スプレッドシートID"),
+    ("other", "未分類の文字列（入力規則・書式の中）"),
+)
+KNOWN_TOP = {"extracted_at_utc", "spreadsheets", "unfollowed_import_ids", "failed_imports", "reviewed_cells"}
+KNOWN_SPREADSHEET = {"spreadsheet_id", "title", "named_ranges", "sheets", "headers"}
+KNOWN_SHEET = {
+    "properties", "conditional_formats", "data_validations", "dependencies", "dynamic_references",
+    "formulas", "formula_analysis_issues", "errors", "setting_dependencies", "grid_extraction",
+}
+ENUM_LIKE = re.compile(r"^[A-Z][A-Z0-9_]*$")
+FLAGS = (
+    ("メール", re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")),
+    ("電話番号らしい", re.compile(r"(?<!\d)0\d{1,4}-\d{1,4}-\d{3,4}(?!\d)|(?<!\d)0\d{9,10}(?!\d)")),
+    ("長い数字列", re.compile(r"\d{8,}")),
+    ("長い英数字", re.compile(r"[A-Za-z0-9_-]{30,}")),
+    ("URL", re.compile(r"https?://", re.IGNORECASE)),
+)
+
+
+@dataclass
+class Entry:
+    count: int = 0
+    locations: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Report:
+    entries: dict[str, dict[str, Entry]] = field(default_factory=lambda: {key: {} for key, _ in CATEGORIES})
+    reviewed: list[dict] = field(default_factory=list)
+    unknown: list[str] = field(default_factory=list)
+    spreadsheets: int = 0
+    sheets: int = 0
+    formulas: int = 0
+    extracted_at: str | None = None
+
+    def add(self, category: str, text, where: str = "", count: int = 1) -> None:
+        if not isinstance(text, str) or not text:
+            return
+        entry = self.entries[category].setdefault(text, Entry())
+        entry.count += max(1, count)
+        if where and where not in entry.locations:
+            entry.locations.append(where)
+
+    def note_unknown(self, label: str) -> None:
+        if label not in self.unknown:
+            self.unknown.append(label)
+
+
+def flags_for(text: str) -> list[str]:
+    return [name for name, pattern in FLAGS if pattern.search(text)]
+
+
+def _text_values(node, key=None):
+    """Strings in a rule that can carry content: user-entered values, and anything not enum-like."""
+    if isinstance(node, dict):
+        for child_key, child in node.items():
+            yield from _text_values(child, child_key)
+    elif isinstance(node, list):
+        for child in node:
+            yield from _text_values(child, key)
+    elif isinstance(node, str):
+        if key == "userEnteredValue":
+            yield node, True
+        elif not ENUM_LIKE.match(node):
+            yield node, False
+
+
+def _add_rule_text(report: Report, category: str, rule, where: str) -> None:
+    for text, entered in _text_values(rule):
+        if entered and text.startswith("="):
+            for literal in formula_tools.string_literals(text):
+                report.add(category, literal, where)
+            if formula_tools.has_unterminated_literal(text):
+                report.add(category, text, where)
+        elif entered:
+            report.add(category, text, where)
+        else:
+            report.add("other", text, where)
+
+
+def _where(sheet_title: str, ranges) -> str:
+    ranges = [r for r in ranges if isinstance(r, str)] if isinstance(ranges, list) else []
+    if not ranges:
+        return sheet_title or ""
+    more = f" ほか{len(ranges) - 1}" if len(ranges) > 1 else ""
+    return f"{sheet_title}!{ranges[0]}{more}"
+
+
+def collect(document) -> Report:
+    if not isinstance(document, dict) or not isinstance(document.get("spreadsheets"), list):
+        raise ValueError("構造出力のJSONではない")
+    report = Report(extracted_at=document.get("extracted_at_utc") if isinstance(document.get("extracted_at_utc"), str) else None)
+    for key in document:
+        if key not in KNOWN_TOP:
+            report.note_unknown(f"最上位の項目 {key}")
+
+    for spreadsheet in document["spreadsheets"]:
+        if not isinstance(spreadsheet, dict):
+            continue
+        report.spreadsheets += 1
+        for key in spreadsheet:
+            if key not in KNOWN_SPREADSHEET:
+                report.note_unknown(f"スプレッドシート内の項目 {key}")
+        report.add("id", spreadsheet.get("spreadsheet_id"), "対象")
+        report.add("title", spreadsheet.get("title"))
+        for named in spreadsheet.get("named_ranges", []) or []:
+            if isinstance(named, dict):
+                report.add("named_range", named.get("name"))
+        for header in spreadsheet.get("headers", []) or []:
+            if isinstance(header, dict):
+                report.add("header", header.get("value"), f"{header.get('sheet')}!{header.get('cell')}")
+
+        for sheet in spreadsheet.get("sheets", []) or []:
+            if not isinstance(sheet, dict):
+                continue
+            report.sheets += 1
+            for key in sheet:
+                if key not in KNOWN_SHEET:
+                    report.note_unknown(f"シート内の項目 {key}")
+            props = sheet.get("properties", {}) if isinstance(sheet.get("properties"), dict) else {}
+            title = props.get("title") if isinstance(props.get("title"), str) else ""
+            report.add("sheet", title)
+
+            for item in sheet.get("formulas", []) or []:
+                if not isinstance(item, dict) or not isinstance(item.get("formula"), str):
+                    continue
+                report.formulas += 1
+                where = _where(title, item.get("ranges"))
+                count = item.get("count") if isinstance(item.get("count"), int) else 1
+                for literal in formula_tools.string_literals(item["formula"]):
+                    report.add("literal", literal, where, count)
+                if formula_tools.has_unterminated_literal(item["formula"]):
+                    report.add("unparsed", item["formula"], where, count)
+
+            for item in sheet.get("dependencies", []) or []:
+                reference = item.get("reference") if isinstance(item, dict) else None
+                if isinstance(reference, str):
+                    report.add("sheet", reference, f"{title} の参照")
+                elif isinstance(reference, dict):
+                    report.add("id", reference.get("spreadsheet_id"), f"{title} の参照")
+            for item in sheet.get("setting_dependencies", []) or []:
+                dependencies = item.get("dependencies") if isinstance(item, dict) else None
+                if isinstance(dependencies, dict):
+                    for name in dependencies.get("sheets", []) or []:
+                        report.add("sheet", name, f"{title} の入力規則・書式")
+                    for imported in dependencies.get("imports", []) or []:
+                        if isinstance(imported, dict):
+                            report.add("id", imported.get("spreadsheet_id"), f"{title} の入力規則・書式")
+
+            for item in sheet.get("data_validations", []) or []:
+                if isinstance(item, dict):
+                    _add_rule_text(report, "validation", item.get("rule"), _where(title, item.get("ranges")))
+            for index, rule in enumerate(sheet.get("conditional_formats", []) or [], 1):
+                _add_rule_text(report, "format", rule, f"{title} の条件付き書式 #{index}")
+
+    for value in document.get("unfollowed_import_ids", []) or []:
+        report.add("id", value, "たどっていない参照先")
+    for item in document.get("failed_imports", []) or []:
+        if isinstance(item, dict):
+            report.add("id", item.get("spreadsheet_id"), "取得に失敗した参照先")
+    for item in document.get("reviewed_cells", []) or []:
+        if isinstance(item, dict):
+            report.reviewed.append(item)
+    return report
+
+
+def _quote(text: str, limit: int = 70) -> str:
+    shown = json.dumps(text, ensure_ascii=False)
+    return shown if len(shown) <= limit else shown[: limit - 1] + "…"
+
+
+def _locations(entry: Entry) -> str:
+    shown = "、".join(entry.locations[:2])
+    more = len(entry.locations) - 2
+    return shown + (f" ほか{more}" if more > 0 else "")
+
+
+def render(report: Report, limit: int = 40, show_all: bool = False, source: str | None = None, size: int | None = None) -> str:
+    lines = ["=== AIへ渡す前の確認用サマリ ==="]
+    if source:
+        lines.append(f"ファイル: {source}" + (f"（{size / 1024:.0f} KB）" if size is not None else ""))
+    lines.append(f"スプレッドシート {report.spreadsheets} 件，シート {report.sheets} 枚，数式パターン {report.formulas} 件"
+                 + (f"，取得 {report.extracted_at}" if report.extracted_at else ""))
+    lines.append("このJSONに含まれる，シート由来の文字列を，出どころ別に並べる．数値・セル参照は構造なので載せない．")
+    lines.append("")
+
+    flagged = []
+    for key, label in CATEGORIES:
+        if key == "id":  # spreadsheet IDs are long by nature and are covered by sharing permissions
+            continue
+        for text, entry in report.entries[key].items():
+            found = flags_for(text)
+            if found:
+                flagged.append((label, text, found, entry))
+    for item in report.reviewed:
+        shown = str(item.get("display_value", ""))
+        found = flags_for(shown)
+        if found:
+            flagged.append(("承認済みセル値", shown, found, Entry(1, [f"{item.get('sheet')}!{item.get('cell')}"])))
+
+    lines.append("--- 区分ごとの件数 ---")
+    for key, label in CATEGORIES:
+        entries = report.entries[key]
+        if entries:
+            lines.append(f"  {label}: {len(entries)} 種類（延べ {sum(e.count for e in entries.values())} 回）")
+    if report.reviewed:
+        masked = sum(1 for item in report.reviewed if str(item.get("value", "")).startswith("〈仮名"))
+        lines.append(f"  承認済みセル値: {len(report.reviewed)} 件" + (f"（うち仮名 {masked} 件）" if masked else ""))
+    if len(lines) == lines.index("--- 区分ごとの件数 ---") + 1:
+        lines.append("  （シート由来の文字列は見つからなかった）")
+    lines.append("")
+
+    if flagged:
+        lines.append(f"--- ⚠ 個人情報の可能性がある値（{len(flagged)} 件）---")
+        for label, text, found, entry in flagged[: None if show_all else limit]:
+            lines.append(f"  ⚠ [{label}] {_quote(text)}  （{'・'.join(found)}）  {_locations(entry)}")
+        if not show_all and len(flagged) > limit:
+            lines.append(f"  …ほか {len(flagged) - limit} 件（--all で全件）")
+        lines.append("")
+
+    for key, label in CATEGORIES:
+        entries = report.entries[key]
+        if not entries:
+            continue
+        ordered = sorted(entries.items(), key=lambda pair: (-pair[1].count, pair[0]))
+        lines.append(f"--- {label}（{len(entries)} 種類）---")
+        for text, entry in ordered[: None if show_all else limit]:
+            times = f" ×{entry.count}" if entry.count > 1 else ""
+            where = _locations(entry)
+            lines.append(f"  {_quote(text)}{times}" + (f"   {where}" if where else ""))
+        if not show_all and len(ordered) > limit:
+            lines.append(f"  …ほか {len(ordered) - limit} 種類（--all で全件）")
+        lines.append("")
+
+    if report.reviewed:
+        lines.append(f"--- 承認済みセル値（{len(report.reviewed)} 件．人が選んで保存したもの）---")
+        for item in report.reviewed[: None if show_all else limit]:
+            value = _quote(str(item.get("value")), 60) if item.get("value_type") == "string" else str(item.get("value"))
+            lines.append(f"  {item.get('sheet')}!{item.get('cell')}  {item.get('value_type')}  {value}")
+        if not show_all and len(report.reviewed) > limit:
+            lines.append(f"  …ほか {len(report.reviewed) - limit} 件（--all で全件）")
+        lines.append("")
+
+    if report.unknown:
+        lines.append("--- ⚠ このツールが知らない項目（一覧に載っていない内容がある可能性）---")
+        lines.extend(f"  {label}" for label in report.unknown)
+        lines.append("  この項目はJSONを直接開いて確認する．")
+        lines.append("")
+
+    lines.append("この一覧はJSONの読み取りを助けるもので，漏れがないことの保証ではない．")
+    lines.append("気になる値があれば，AIへ渡さず，元のシートや確認画面の仮名化を使い直す．")
+    return "\n".join(lines)
+
+
+def load(path: Path) -> dict:
+    try:
+        if path.stat().st_size > MAX_FILE_BYTES:
+            raise ValueError("ファイルが大きすぎる")
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise ValueError(f"ファイルを開けない（{type(exc).__name__}）") from exc
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        raise ValueError("UTF-16のファイルである．Windows PowerShell 5.1のリダイレクトで作ると起きる．PowerShell 7で作り直す")
+    try:
+        return json.loads(raw.decode("utf-8-sig"))
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError("UTF-8のJSONとして読めない") from exc
+
+
+def main(argv=None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    parser = argparse.ArgumentParser(description="Summarise what a structure JSON would disclose.")
+    parser.add_argument("path", help="structure JSON (optionally with reviewed cells)")
+    parser.add_argument("--limit", type=int, default=40, help="items shown per section (default 40)")
+    parser.add_argument("--all", action="store_true", help="show every item")
+    args = parser.parse_args(argv)
+    if args.limit < 1:
+        parser.error("limit must be at least 1")
+    path = Path(args.path)
+    try:
+        report = collect(load(path))
+    except ValueError as exc:
+        print(f"確認できなかった: {exc}", file=sys.stderr)
+        return 2
+    print(render(report, args.limit, args.all, source=path.name, size=path.stat().st_size))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
