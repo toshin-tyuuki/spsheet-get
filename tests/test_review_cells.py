@@ -2,6 +2,7 @@ import json
 import math
 import os
 import tempfile
+import time
 import tkinter as tk
 import unittest
 from pathlib import Path
@@ -19,14 +20,11 @@ from spsheet_get.review_cells import (
     approved_payload,
     candidate_details,
     candidates_from_response,
-    default_range,
     describe_error,
     extract_spreadsheet_id,
     fetch_sheet_names,
     fetch_sheets,
     follow_up_command,
-    header_range,
-    page_range,
     parse_range,
     typed_value,
     write_payload,
@@ -148,39 +146,6 @@ class PureHelperTest(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertIsNone(extract_spreadsheet_id(text))
 
-    def test_first_view_fits_the_cell_limit_and_the_sheet(self):
-        wide = default_range(SheetInfo("S", 1000, 26))
-        self.assertEqual((wide.first_row, wide.first_col, wide.last_row, wide.last_col), (1, 1, 20, 10))
-        self.assertLessEqual(wide.size, rc.MAX_CELLS)
-        narrow = default_range(SheetInfo("S", 1000, 3))
-        self.assertEqual((narrow.last_row, narrow.last_col), (66, 3))
-        small = default_range(SheetInfo("S", 4, 2))
-        self.assertEqual((small.last_row, small.last_col), (4, 2))
-        self.assertEqual(header_range(SheetInfo("S", 100, 26)).cells_a1, "A1:Z1")
-        self.assertLessEqual(header_range(SheetInfo("S", 100, 5000)).size, rc.MAX_CELLS)
-
-    def test_paging_moves_by_the_visible_height_and_stops_at_the_edges(self):
-        sheet = SheetInfo("S", 50, 26)
-        first = CellRange("S", 1, 1, 20, 10)
-        second = page_range(first, 1, sheet)
-        self.assertEqual((second.first_row, second.last_row), (21, 40))
-        third = page_range(second, 1, sheet)
-        self.assertEqual((third.first_row, third.last_row), (41, 50))
-        self.assertIsNone(page_range(third, 1, sheet))
-        self.assertIsNone(page_range(first, -1, sheet))
-        self.assertEqual(page_range(second, -1, sheet), first)
-
-    def test_column_paging_moves_by_the_visible_width_and_stops_at_the_edges(self):
-        sheet = SheetInfo("S", 50, 26)
-        first = CellRange("S", 1, 1, 20, 10)
-        second = rc.page_columns(first, 1, sheet)
-        self.assertEqual((second.first_col, second.last_col, second.first_row, second.last_row), (11, 20, 1, 20))
-        third = rc.page_columns(second, 1, sheet)
-        self.assertEqual((third.first_col, third.last_col), (21, 26))
-        self.assertIsNone(rc.page_columns(third, 1, sheet))
-        self.assertIsNone(rc.page_columns(first, -1, sheet))
-        self.assertEqual(rc.page_columns(second, -1, sheet), first)
-
     def test_launch_arguments_become_a_suggestion_and_bad_ones_are_refused(self):
         parser = rc.build_parser("x")
         args = parser.parse_args(["--id", f"https://docs.google.com/spreadsheets/d/{SID}/edit", "--suggest", "'名簿'!A1:D1",
@@ -203,7 +168,7 @@ class PureHelperTest(unittest.TestCase):
             return exc
 
         self.assertIn("共有", describe_error(api_error(403)))
-        self.assertIn("見つからない", describe_error(api_error(404)))
+        self.assertIn("見つかりません", describe_error(api_error(404)))
         self.assertIn("待って", describe_error(api_error(429)))
         self.assertIn("HTTP 503", describe_error(api_error(503)))
         self.assertIn("鍵", describe_error(FileNotFoundError("C:/secret/key.json")))
@@ -313,6 +278,25 @@ class SelectionStoreTest(unittest.TestCase):
         self.assertIsNone(store.get("名簿", 1, 1))
 
 
+    def test_unread_blocks_are_planned_as_one_aligned_request_and_not_asked_twice(self):
+        store = SelectionStore()
+        store.reset(SID, ["S"])
+        window = CellRange("S", 1, 1, 15, 9)
+        box = store.plan(window, 100, 26)
+        self.assertEqual(box, CellRange("S", 1, 1, 20, 10))
+        store.mark_loaded(box)
+        self.assertIsNone(store.plan(window, 100, 26))
+        self.assertTrue(store.is_loaded("S", 20, 10))
+        self.assertFalse(store.is_loaded("S", 21, 1))
+        self.assertEqual(store.plan(CellRange("S", 15, 1, 35, 9), 100, 26), CellRange("S", 21, 1, 40, 10))
+        self.assertEqual(store.plan(CellRange("S", 90, 1, 100, 3), 100, 26), CellRange("S", 81, 1, 100, 10))
+        self.assertEqual(store.plan(CellRange("S", 21, 1, 25, 3), 25, 5), CellRange("S", 21, 1, 25, 5))
+        huge = store.plan(CellRange("S", 1, 1, 5000, 26), 5000, 26)
+        self.assertLessEqual(huge.size, rc.MAX_FETCH_CELLS)
+        store.reset(SID, ["S"])
+        self.assertFalse(store.is_loaded("S", 1, 1))
+
+
 def fake_client(sheets, log):
     """A Sheets client double: sheet list for metadata calls, synthetic cells for range calls."""
 
@@ -322,7 +306,9 @@ def fake_client(sheets, log):
             return {"sheets": [{"properties": {"title": s.title, "sheetType": "GRID",
                                                "gridProperties": {"rowCount": s.rows, "columnCount": s.cols}}}
                                for s in sheets]}
-        requested = parse_range(params["ranges"])
+        sheet_part, cells_part = params["ranges"].rsplit("!", 1)
+        first, last = (rc.split_cell(part) for part in cells_part.split(":"))
+        requested = CellRange(sheet_part.strip("'").replace("''", "'"), first[0], first[1], last[0], last[1])
         rows = []
         for r in range(requested.first_row, requested.last_row + 1):
             values = []
@@ -358,9 +344,12 @@ class ScreenTest(unittest.TestCase):
             cls.shared_root = tk.Tk()
         except tk.TclError:
             raise unittest.SkipTest("no display")
+        cls.saved_delay = CellReview.fetch_delay
+        CellReview.fetch_delay = 0
 
     @classmethod
     def tearDownClass(cls):
+        CellReview.fetch_delay = cls.saved_delay
         cls.shared_root.destroy()
 
     def setUp(self):
@@ -369,30 +358,91 @@ class ScreenTest(unittest.TestCase):
             child.destroy()
         self.root.update()
         self.log = []
-        sheets = [SheetInfo("名簿", 100, 26), SheetInfo("評価", 30, 5)]
-        self.app = CellReview(self.root, client_factory=lambda: fake_client(sheets, self.log), worker=ImmediateWorker())
-        self.root.update()
+        self.sheets = [SheetInfo("名簿", 100, 26), SheetInfo("評価", 30, 5)]
+        self.app = CellReview(self.root, client_factory=lambda: fake_client(self.sheets, self.log), worker=ImmediateWorker())
+        self.settle()
+
+    def settle(self):
+        """Let idle redraws and the (zero-delay) read of the cells in view run."""
+        for _ in range(6):
+            self.root.update()
+            time.sleep(0.01)
 
     def load(self):
         self.app.id_text.set(f"https://docs.google.com/spreadsheets/d/{SID}/edit")
         self.app.on_id_submit()
-        self.root.update()
+        self.settle()
+
+    def at(self, row, col):
+        """Mouse event on a cell, for a view scrolled to the top left."""
+        grid = self.app.grid
+        return SimpleNamespace(x=(col - 1) * grid.cell_w + 5, y=(row - 1) * grid.cell_h + 5)
 
     def click(self, row, col):
-        grid, r = self.app.grid, self.app.grid.range
-        event = SimpleNamespace(x=(col - r.first_col) * grid.cell_w + 5, y=(row - r.first_row) * grid.cell_h + 5)
-        grid._press(event)
-        grid._release(event)
+        grid = self.app.grid
+        grid._press(self.at(row, col))
+        grid._release(self.at(row, col))
 
-    def test_pasting_a_url_lists_sheets_and_shows_the_first_one_without_further_input(self):
+    def requested(self):
+        return [params["ranges"] for _id, params in self.log if "ranges" in params]
+
+    def test_pasting_a_url_lists_sheets_and_reads_what_fits_in_the_window_without_further_input(self):
         self.load()
         self.assertEqual(self.app.id_text.get(), SID)
         self.assertEqual(self.app.sheet_list.size(), 2)
         self.assertEqual(self.app.current.title, "名簿")
-        self.assertEqual(self.app.grid.range, CellRange("名簿", 1, 1, 20, 10))
-        self.assertEqual(self.app.range_text.get(), "A1:J20")
-        ranges = [params["ranges"] for _id, params in self.log if "ranges" in params]
-        self.assertEqual(ranges, ["'名簿'!A1:J20"])
+        grid, store = self.app.grid, self.app.store
+        first_row, last_row, first_col, last_col = grid.window()
+        self.assertEqual((first_row, first_col), (1, 1))
+        for row, col in ((first_row, first_col), (last_row, last_col)):
+            self.assertTrue(store.is_loaded("名簿", row, col))
+        self.assertEqual(len(self.requested()), 1)                    # one request covers the whole window
+        self.assertTrue(self.requested()[0].startswith("'名簿'!A1:"))
+        self.assertEqual(self.app.range_text.get(), grid.visible_range().cells_a1)
+
+    def test_scrolling_reads_the_cells_that_come_into_view_and_only_those(self):
+        self.load()
+        grid, store = self.app.grid, self.app.store
+        before = len(self.requested())
+        grid.goto(60, 1)
+        self.settle()
+        first_row, last_row, first_col, last_col = grid.window()
+        self.assertLessEqual(abs(first_row - 60), 1)
+        self.assertTrue(store.is_loaded("名簿", first_row, 1) and store.is_loaded("名簿", last_row, last_col))
+        self.assertEqual(store.get("名簿", first_row, 1).value, f"サンプル{first_row}")
+        self.assertEqual(len(self.requested()) - before, 1)
+        self.assertNotIn("A1:", self.requested()[-1])                  # the top of the sheet is not read again
+
+    def test_wheel_and_keys_move_the_view_and_the_focus(self):
+        self.load()
+        grid = self.app.grid
+        grid._wheel(SimpleNamespace(delta=-120), False)                 # one notch down
+        self.settle()
+        self.assertEqual(grid.window()[0], 4)
+        grid._wheel(SimpleNamespace(delta=120), False)
+        self.settle()
+        self.assertEqual(grid.window()[0], 1)
+        grid.focus_pos = (grid.window()[1], 1)
+        grid._move(1, 0)                                                # arrow down at the last visible row
+        self.settle()
+        self.assertEqual(grid.focus_pos[0], grid.window()[1])
+        self.assertGreater(grid.window()[0], 1)
+        top = grid.window()[0]
+        grid._page(1, 0)
+        self.settle()
+        self.assertGreater(grid.window()[0], top)
+        self.assertTrue(self.app.store.is_loaded("名簿", *grid.focus_pos[:1], 1))
+
+    def test_typing_a_cell_moves_the_view_there(self):
+        self.load()
+        self.app.range_text.set("D25")
+        self.app.on_range_submit()
+        self.settle()
+        first_row, _last_row, first_col, _last_col = self.app.grid.window()
+        self.assertEqual((first_row, first_col), (25, 4))
+        self.app.range_text.set("zz")
+        self.app.on_range_submit()
+        self.assertIn("A1形式", self.app.status.get())
 
     def test_bad_id_and_failures_are_reported_without_loading(self):
         self.app.id_text.set("not an id")
@@ -407,18 +457,20 @@ class ScreenTest(unittest.TestCase):
         self.click(1, 1)                                # clicking again releases
         self.assertEqual(self.app.store.count, 0)
         grid = self.app.grid
-        grid._toggle_all(grid._column_keys(2))          # whole column B: 19 numbers + the header string
-        self.assertEqual(self.app.store.count, 20)
-        grid._toggle_all(grid._row_keys(1))             # header row: only the 10 string cells in row 1 that exist
-        self.assertGreater(self.app.store.count, 20)
+        last_row = grid.window()[1]
+        grid._toggle_all(grid._column_keys(2))          # column B as far as it is in view: the header string + numbers
+        self.assertEqual(self.app.store.count, last_row)
+        before = self.app.store.count
+        grid._toggle_all(grid._row_keys(1))             # header row in view
+        self.assertGreater(self.app.store.count, before)
         self.app.store.clear()
         self.app.refresh_selection()
 
         self.click(2, 2)
         self.app.select_sheet(1)
-        self.root.update()
+        self.settle()
         self.assertEqual(self.app.current.title, "評価")
-        self.assertEqual(self.app.grid.range, CellRange("評価", 1, 1, 30, 5))
+        self.assertEqual(self.app.sheet_list.curselection(), (1,))
         self.click(1, 1)
         self.assertEqual(self.app.store.sheet_count, 2)
         self.assertIn("✓1", self.app.sheet_list.get(0))
@@ -426,16 +478,33 @@ class ScreenTest(unittest.TestCase):
 
     def test_dragging_paints_a_rectangle_and_shrinking_restores_cells(self):
         self.load()
-        grid, r = self.app.grid, self.app.grid.range
-        at = lambda row, col: SimpleNamespace(x=(col - 1) * grid.cell_w + 5, y=(row - 1) * grid.cell_h + 5)
-        grid._press(at(2, 1))
-        grid._motion(at(4, 2))
+        grid = self.app.grid
+        grid._press(self.at(2, 1))
+        grid._motion(self.at(4, 2))
         self.assertEqual(self.app.store.count, 6)       # 3 rows x (name, number)
-        grid._motion(at(3, 1))
+        grid._motion(self.at(3, 1))
         self.assertEqual(self.app.store.count, 2)       # shrinking gives cells back
-        grid._release(at(3, 1))
+        grid._release(self.at(3, 1))
         self.assertEqual(self.app.store.count, 2)
 
+    def test_shift_click_takes_the_rectangle_from_the_previous_click(self):
+        self.load()
+        self.click(2, 1)
+        grid = self.app.grid
+        event = self.at(4, 2)
+        event.state = 1                                  # Shift
+        grid._press(event)
+        grid._release(event)
+        self.assertEqual(self.app.store.count, 6)        # A2:B4, each a name and a number
+
+    def test_cells_not_read_yet_cannot_be_chosen_and_the_person_is_told(self):
+        self.load()
+        grid = self.app.grid
+        self.assertIsNone(grid._selectable(90, 1))       # row 90 was never read
+        grid.focus_pos = (2, 1)
+        grid.body.yview_moveto(0.89)                     # scrolled far away, nothing read there yet
+        grid._press(SimpleNamespace(x=5, y=5, state=1))  # Shift+click on row 90
+        self.assertIn("まだ読み込んでいない", self.app.status.get())
     def test_mask_mode_marks_new_string_cells_and_the_saved_file_has_pseudonyms(self):
         self.load()
         self.click(1, 1)                                 # header kept as is
@@ -480,58 +549,37 @@ class ScreenTest(unittest.TestCase):
         for child in self.root.winfo_children():
             child.destroy()
         self.log.clear()
-        sheets = [SheetInfo("名簿", 100, 26), SheetInfo("評価", 30, 5)]
-        self.app = CellReview(self.root, client_factory=lambda: fake_client(sheets, self.log),
+        self.app = CellReview(self.root, client_factory=lambda: fake_client(self.sheets, self.log),
                               worker=ImmediateWorker(), suggestion=suggestion)
-        self.root.update()
+        self.settle()
 
-    def test_a_suggestion_prefills_but_loads_and_selects_nothing_until_the_person_acts(self):
-        self.make_suggested(rc.Suggestion(SID, (parse_range("'評価'!B2:C3"), parse_range("'名簿'!A1:B2")), "点数を確認する"))
-        self.assertEqual(self.app.id_text.get(), SID)
-        self.assertEqual(self.log, [])                               # nothing fetched yet
+    def test_a_suggested_id_loads_by_itself_and_shows_the_first_range_but_selects_nothing(self):
+        suggested = parse_range("'評価'!B2:C3")
+        self.make_suggested(rc.Suggestion(SID, (suggested, parse_range("'名簿'!A1:B2")), "点数を確認する"))
+        app = self.app
+        self.assertEqual(app.id_text.get(), SID)
+        self.assertEqual(len(app.sheets), 2)                         # no button press needed
+        self.assertEqual(app.current.title, "評価")                  # the first suggested range, not the first sheet
+        first_row, _last_row, first_col, _last_col = app.grid.window()
+        self.assertEqual(first_row, 2)                               # scrolled to it (a 5-column sheet cannot scroll sideways)
+        self.assertLessEqual(first_col, 2)
+        self.assertEqual(app.grid.highlight, suggested)              # and outlined
+        self.assertEqual(app.store.count, 0)                         # no auto-selection
+        self.assertEqual(app.sheet_list.curselection(), (1,))
+        app.show_suggested(parse_range("'名簿'!A1:B2"))              # a suggestion button for another sheet
+        self.settle()
+        self.assertEqual((app.current.title, app.sheet_list.curselection()), ("名簿", (0,)))
+        self.assertEqual(app.store.count, 0)
+        app.show_suggested(parse_range("'無い'!A1:B2"))
+        self.assertIn("ありません", app.status.get())
+        self.assertEqual(app.current.title, "名簿")
+
+    def test_a_suggestion_without_an_id_waits_for_the_person_to_paste_one(self):
+        self.make_suggested(rc.Suggestion(None, (parse_range("'名簿'!A1:B2"),), "確認する"))
+        self.assertEqual(self.log, [])
         self.app.show_suggested(parse_range("'名簿'!A1:B2"))
         self.assertIn("先に", self.app.status.get())
         self.assertEqual(self.log, [])
-        self.app.on_id_submit()                                      # the person presses "読み込む"
-        self.root.update()
-        self.assertEqual(self.app.current.title, "評価")             # the first suggested range, not the default one
-        self.assertEqual(self.app.grid.range, CellRange("評価", 2, 2, 3, 3))
-        self.assertEqual(self.app.store.count, 0)                    # no auto-selection
-        self.assertEqual(self.app.sheet_list.curselection(), (1,))
-        self.app.show_suggested(parse_range("'名簿'!A1:B2"))         # a suggestion button for another sheet
-        self.assertEqual((self.app.current.title, self.app.sheet_list.curselection()), ("名簿", (0,)))
-        self.assertEqual(self.app.store.count, 0)
-        self.app.show_suggested(parse_range("'無い'!A1:B2"))
-        self.assertIn("ない", self.app.status.get())
-        self.assertEqual(self.app.current.title, "名簿")
-
-    def test_scrolling_or_moving_past_the_end_loads_the_neighbouring_rows_and_columns(self):
-        self.load()
-        grid = self.app.grid
-        with mock.patch.object(grid.body, "yview", return_value=(0.0, 1.0)):
-            grid._wheel(SimpleNamespace(delta=-120), False)          # wheel down at the bottom
-        self.assertEqual(grid.range, CellRange("名簿", 21, 1, 40, 10))
-        with mock.patch.object(grid.body, "yview", return_value=(0.0, 1.0)):
-            grid._wheel(SimpleNamespace(delta=120), False)           # wheel up at the top: back, ending at the bottom
-        self.assertEqual(grid.range, CellRange("名簿", 1, 1, 20, 10))
-        self.assertEqual(grid.focus_pos, (20, 1))
-        grid.focus_pos = (20, 10)
-        grid._move(0, 1)                                             # arrow right at the last column
-        self.assertEqual(grid.range, CellRange("名簿", 1, 11, 20, 20))
-        grid._edge(0, -1)
-        self.assertEqual(grid.range.first_col, 1)
-        self.app.loading = True                                      # a load in flight: no second request
-        before = len(self.log)
-        grid._edge(1, 0)
-        self.assertEqual(len(self.log), before)
-
-    def test_shift_click_takes_the_rectangle_from_the_previous_click(self):
-        self.load()
-        self.click(2, 1)
-        grid = self.app.grid
-        grid._press(SimpleNamespace(x=1 * grid.cell_w + 5, y=3 * grid.cell_h + 5, state=1))   # B4 with Shift
-        grid._release(None)
-        self.assertEqual(self.app.store.count, 6)                    # A2:B4, each a name and a number
 
     def test_the_save_dialog_starts_where_the_suggestion_says_but_only_in_an_existing_folder(self):
         with tempfile.TemporaryDirectory() as directory:
