@@ -14,6 +14,7 @@ from pathlib import Path
 
 import gspread
 
+from . import compact
 from .formula import dependencies, normalize_formula
 
 READONLY = "https://www.googleapis.com/auth/spreadsheets.readonly"
@@ -389,15 +390,14 @@ def main(argv=None, prog=None):
         result["reviewed_cells"] = reviewed_cells
     if args.mask_ids:
         result = mask_ids(result)
+    text = compact.dumps(compact.to_v2(result))
     if output_path is None:
-        json.dump(result, sys.stdout, ensure_ascii=False, indent=2)
-        print()
+        sys.stdout.write(text)
         return
     output_path.parent.mkdir(parents=True, exist_ok=True)
     try:
         with output_path.open("x", encoding="utf-8", newline="\n") as handle:
-            json.dump(result, handle, ensure_ascii=False, indent=2)
-            handle.write("\n")
+            handle.write(text)
     except FileExistsError:
         parser.error(f"output file already exists: {output_path}")
     print(f"Saved: {output_path}", file=sys.stderr)

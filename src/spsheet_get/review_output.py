@@ -20,6 +20,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import compact
 from . import formula as formula_tools
 
 MAX_FILE_BYTES = 200_000_000
@@ -36,12 +37,14 @@ CATEGORIES = (
     ("id", "スプレッドシートID"),
     ("other", "未分類の文字列（入力規則・書式の中）"),
 )
-KNOWN_TOP = {"extracted_at_utc", "spreadsheets", "unfollowed_import_ids", "failed_imports", "reviewed_cells"}
+KNOWN_TOP = {"format_version", "extracted_at_utc", "spreadsheets", "unfollowed_import_ids", "failed_imports", "reviewed_cells"}
 KNOWN_SPREADSHEET = {"spreadsheet_id", "title", "named_ranges", "sheets", "headers"}
 KNOWN_SHEET = {
-    "properties", "conditional_formats", "data_validations", "dependencies", "dynamic_references",
+    "name", "type", "hidden", "rows", "cols", "frozen_rows", "frozen_cols", "extra_properties",
+    "conditional_formats", "data_validations", "dependencies", "dynamic_references",
     "formulas", "formula_analysis_issues", "errors", "setting_dependencies", "grid_extraction",
 }
+RULE_NON_TEXT = {"ranges", "type", "strict", "dropdown"}
 ENUM_LIKE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 FLAGS = (
     ("メール", re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")),
@@ -100,17 +103,41 @@ def _text_values(node, key=None):
             yield node, False
 
 
+def _add_entered(report: Report, category: str, text: str, where: str) -> None:
+    """A value a person typed into a rule: a formula contributes its string literals, anything else is listed as is."""
+    if text.startswith("="):
+        for literal in formula_tools.string_literals(text):
+            report.add(category, literal, where)
+        if formula_tools.has_unterminated_literal(text):
+            report.add(category, text, where)
+    else:
+        report.add(category, text, where)
+
+
 def _add_rule_text(report: Report, category: str, rule, where: str) -> None:
     for text, entered in _text_values(rule):
-        if entered and text.startswith("="):
-            for literal in formula_tools.string_literals(text):
-                report.add(category, literal, where)
-            if formula_tools.has_unterminated_literal(text):
-                report.add(category, text, where)
-        elif entered:
-            report.add(category, text, where)
+        if entered:
+            _add_entered(report, category, text, where)
         else:
             report.add("other", text, where)
+
+
+def _add_setting_text(report: Report, category: str, item, where: str) -> None:
+    """Text in a validation or conditional format (format v2, or the raw API shape)."""
+    if not isinstance(item, dict):
+        _add_rule_text(report, category, item, where)
+        return
+    for key, value in item.items():
+        if key in RULE_NON_TEXT:
+            continue
+        if key == "values" and isinstance(value, list):
+            for entry in value:
+                if isinstance(entry, str):
+                    _add_entered(report, category, entry, where)
+                else:
+                    _add_rule_text(report, category, entry, where)
+        else:
+            _add_rule_text(report, category, value, where)
 
 
 def _where(sheet_title: str, ranges) -> str:
@@ -124,6 +151,7 @@ def _where(sheet_title: str, ranges) -> str:
 def collect(document) -> Report:
     if not isinstance(document, dict) or not isinstance(document.get("spreadsheets"), list):
         raise ValueError("構造出力のJSONではない")
+    document = compact.to_v2(document)  # an output written before format v2 is read through the same path
     report = Report(extracted_at=document.get("extracted_at_utc") if isinstance(document.get("extracted_at_utc"), str) else None)
     for key in document:
         if key not in KNOWN_TOP:
@@ -152,9 +180,9 @@ def collect(document) -> Report:
             for key in sheet:
                 if key not in KNOWN_SHEET:
                     report.note_unknown(f"シート内の項目 {key}")
-            props = sheet.get("properties", {}) if isinstance(sheet.get("properties"), dict) else {}
-            title = props.get("title") if isinstance(props.get("title"), str) else ""
+            title = sheet.get("name") if isinstance(sheet.get("name"), str) else ""
             report.add("sheet", title)
+            _add_rule_text(report, "other", sheet.get("extra_properties"), f"{title} のシート設定")
 
             for item in sheet.get("formulas", []) or []:
                 if not isinstance(item, dict) or not isinstance(item.get("formula"), str):
@@ -184,9 +212,9 @@ def collect(document) -> Report:
 
             for item in sheet.get("data_validations", []) or []:
                 if isinstance(item, dict):
-                    _add_rule_text(report, "validation", item.get("rule"), _where(title, item.get("ranges")))
+                    _add_setting_text(report, "validation", item, _where(title, item.get("ranges")))
             for index, rule in enumerate(sheet.get("conditional_formats", []) or [], 1):
-                _add_rule_text(report, "format", rule, f"{title} の条件付き書式 #{index}")
+                _add_setting_text(report, "format", rule, f"{title} の条件付き書式 #{index}")
 
     for value in document.get("unfollowed_import_ids", []) or []:
         report.add("id", value, "たどっていない参照先")

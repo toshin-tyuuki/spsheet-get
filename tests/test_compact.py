@@ -1,0 +1,124 @@
+import copy
+import json
+import unittest
+
+from spsheet_get import compact
+from test_review_output import real_structure_output
+
+
+class FormatTest(unittest.TestCase):
+    def setUp(self):
+        self.raw = real_structure_output()
+        self.v2 = compact.to_v2(copy.deepcopy(self.raw))
+        self.sheet = self.v2["spreadsheets"][0]["sheets"][0]
+
+    def test_version_marker_comes_first_and_conversion_is_idempotent(self):
+        self.assertEqual(next(iter(self.v2)), "format_version")
+        self.assertEqual(self.v2["format_version"], 2)
+        self.assertEqual(compact.to_v2(self.v2), self.v2)
+
+    def test_normalized_is_dropped_and_the_rest_of_each_formula_is_kept(self):
+        raw_formulas = self.raw["spreadsheets"][0]["sheets"][0]["formulas"]
+        self.assertTrue(all("normalized" not in item for item in self.sheet["formulas"]))
+        self.assertEqual(
+            self.sheet["formulas"],
+            [{key: value for key, value in item.items() if key != "normalized"} for item in raw_formulas],
+        )
+
+    def test_sheet_properties_are_flattened_and_empty_sections_are_left_out(self):
+        self.assertEqual((self.sheet["name"], self.sheet["rows"], self.sheet["cols"]), ("名簿", 3, 3))
+        for gone in ("properties", "errors", "dynamic_references", "formula_analysis_issues", "setting_dependencies"):
+            self.assertNotIn(gone, self.sheet)
+        self.assertNotIn("unfollowed_import_ids", compact.to_v2({"spreadsheets": [], "unfollowed_import_ids": []}))
+
+    def test_validation_and_conditional_format_lose_the_api_nesting(self):
+        self.assertEqual(self.sheet["data_validations"], [{"type": "ONE_OF_LIST", "values": ["合格", "不合格"], "ranges": ["B1"]}])
+        rule = self.sheet["conditional_formats"][0]
+        self.assertEqual((rule["type"], rule["values"], rule["ranges"]), ("TEXT_EQ", ["サンプル花子"], ["'名簿'"]))
+        self.assertEqual(rule["format"], {"textFormat": {"bold": True}})
+
+    def test_named_range_becomes_a1_and_unknown_fields_are_copied(self):
+        self.assertEqual(self.v2["spreadsheets"][0]["named_ranges"], [{"name": "対象者リスト", "range": "'名簿'"}])
+        raw = copy.deepcopy(self.raw)
+        raw["new_top"] = {"x": 1}
+        raw["spreadsheets"][0]["sheets"][0]["comments"] = ["c"]
+        raw["spreadsheets"][0]["sheets"][0]["properties"]["tabColor"] = "red"
+        converted = compact.to_v2(raw)
+        self.assertEqual(converted["new_top"], {"x": 1})
+        self.assertEqual(converted["spreadsheets"][0]["sheets"][0]["comments"], ["c"])
+        self.assertEqual(converted["spreadsheets"][0]["sheets"][0]["extra_properties"], {"tabColor": "red"})
+
+    def test_no_user_entered_text_is_lost(self):
+        def entered(node):
+            if isinstance(node, dict):
+                for key, value in node.items():
+                    if key == "userEnteredValue" and isinstance(value, str):
+                        yield value
+                    else:
+                        yield from entered(value)
+            elif isinstance(node, list):
+                for value in node:
+                    yield from entered(value)
+
+        text = json.dumps(self.v2, ensure_ascii=False)
+        for value in entered(self.raw):
+            self.assertIn(json.dumps(value, ensure_ascii=False)[1:-1], text)
+
+
+class GridRangeTest(unittest.TestCase):
+    titles = {0: "表", 7: "it's"}
+
+    def a1(self, **grid):
+        return compact.grid_range_a1(grid, self.titles)
+
+    def test_shapes(self):
+        self.assertEqual(self.a1(sheetId=0), "'表'")
+        self.assertEqual(self.a1(startRowIndex=0), "'表'")
+        self.assertEqual(self.a1(startRowIndex=0, endRowIndex=3, startColumnIndex=1, endColumnIndex=3), "'表'!B1:C3")
+        self.assertEqual(self.a1(startRowIndex=4, endRowIndex=5, startColumnIndex=2, endColumnIndex=3), "'表'!C5")
+        self.assertEqual(self.a1(startColumnIndex=1, endColumnIndex=2), "'表'!B:B")
+        self.assertEqual(self.a1(startRowIndex=2, endRowIndex=4), "'表'!3:4")
+        self.assertEqual(self.a1(sheetId=7, startRowIndex=0, endRowIndex=1, startColumnIndex=0, endColumnIndex=1), "'it''s'!A1")
+
+    def test_unresolvable_ranges_are_none(self):
+        self.assertIsNone(self.a1(sheetId=99))
+        self.assertIsNone(self.a1(startRowIndex=-1, endRowIndex=2, startColumnIndex=0, endColumnIndex=1))
+        self.assertIsNone(compact.grid_range_a1("A1", self.titles))
+
+
+class ErrorRangesTest(unittest.TestCase):
+    def test_scattered_ranges_keep_the_widest_and_summarise_the_rest(self):
+        ranges = [f"G{row}" for row in range(1, 60, 2)] + ["C100:C5000", "D7"]
+        item = {"type": "N_A", "count": len(ranges) - 1 + 4901, "ranges": ranges}
+        out = compact._error(item)
+        self.assertEqual(len(out["ranges"]), compact.ERROR_RANGE_LIMIT)
+        self.assertIn("C100:C5000", out["ranges"])
+        self.assertEqual(out["ranges_omitted"], len(ranges) - compact.ERROR_RANGE_LIMIT)
+        self.assertEqual(out["by_column"], {"C": 4901, "D": 1, "G": 30})
+        self.assertEqual(out["count"], item["count"])
+
+    def test_short_lists_and_unrecognised_shapes_are_unchanged(self):
+        short = {"type": "REF", "count": 2, "ranges": ["A1", "B2"]}
+        self.assertEqual(compact._error(short), short)
+        odd = {"type": "REF", "count": 30, "ranges": ["A1:B2"] * 30}
+        self.assertEqual(compact._error(odd), odd)
+
+
+class DumpsTest(unittest.TestCase):
+    def test_output_is_valid_json_with_one_line_per_formula(self):
+        document = compact.to_v2(real_structure_output())
+        text = compact.dumps(document)
+        self.assertEqual(json.loads(text), document)
+        self.assertTrue(text.endswith("\n"))
+        formula_lines = [line for line in text.splitlines() if line.lstrip().startswith('{"formula"')]
+        self.assertEqual(len(formula_lines), 4)
+
+    def test_long_items_stay_on_one_line_at_item_depth(self):
+        formula = "=" + "A1+" * 100 + "A1"
+        document = {"spreadsheets": [{"sheets": [{"formulas": [{"formula": formula, "count": 1, "ranges": ["A1"]}]}]}]}
+        lines = compact.dumps(document).splitlines()
+        self.assertEqual(sum(formula in line for line in lines), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

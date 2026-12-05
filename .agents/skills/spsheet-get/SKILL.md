@@ -29,7 +29,9 @@ uv run --project PATH_TO_SPSHEET_GET --locked --no-sync spsheet-get structure SP
 
 1万文字を超える数式は解析せず，`formula_analysis_issues` に `formula_too_long` として記録する．依存なしとは扱わない．
 
-数式のパターン，位置，件数，依存関係を調べ，`formula_analysis_issues`，`dynamic_references`，`unfollowed_import_ids`，`failed_imports` も確認する．未解析・未取得を依存なしや正常と扱わない．数式解析が全構文を網羅する保証はない．エラー種別だけで不具合と断定せず，配列数式の展開範囲も出力されない点に留意する．
+出力は `format_version: 2` で，該当がないセクションは省略される．省略は「見つからなかった」を意味する．`errors` は範囲が多い種別を主な20範囲に絞り，`ranges_omitted` と `by_column` に省略分を示す．`count` は全体の件数である．
+
+数式のパターン，位置，件数，依存関係を調べ，`formula_analysis_issues`，`dynamic_references`，`unfollowed_import_ids`，`failed_imports` が出力にあれば確認する．未解析・未取得を依存なしや正常と扱わない．数式解析が全構文を網羅する保証はない．エラー種別だけで不具合と断定せず，配列数式の展開範囲も出力されない点に留意する．
 
 ## 通常セル値が必要な場合
 
