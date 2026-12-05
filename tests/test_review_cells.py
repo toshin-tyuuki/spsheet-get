@@ -161,6 +161,20 @@ class PureHelperTest(unittest.TestCase):
             with self.subTest(bad=bad), mock.patch("sys.stderr"), self.assertRaises(SystemExit):
                 rc.suggestion_from_args(parser, parser.parse_args(bad))
 
+    def test_the_report_to_the_ai_has_counts_only_and_says_when_nothing_was_saved(self):
+        suggestion = rc.Suggestion(SID, (parse_range("'名簿'!A1:B2"), parse_range("'評価'!A1:A3")), "確認")
+        report = rc.outcome_report(suggestion, [], 0)
+        self.assertIn("保存: なし", report)
+        self.assertIn("'名簿'!A1:B2: 保存なし", report)
+        saves = [(SID, frozenset({("名簿", 1, 1), ("名簿", 2, 2), ("名簿", 9, 9)})), ("other" * 6, frozenset({("評価", 1, 1)}))]
+        report = rc.outcome_report(suggestion, saves, 2)
+        self.assertIn("保存: 1 回，計 3 セル", report)                  # the other spreadsheet's save is not counted
+        self.assertIn("'名簿'!A1:B2: 2/4 セルを保存", report)
+        self.assertIn("'評価'!A1:A3: 保存なし", report)
+        self.assertIn("提案範囲の外で保存: 1 セル", report)
+        self.assertIn("保存されないまま閉じた選択: 2 件", report)
+        self.assertNotIn("json", report.lower())          # no file path, and no cell values
+
     def test_error_messages_are_actionable_and_do_not_echo_response_bodies(self):
         def api_error(status, body="秘密の本文 https://sheets.example/secret"):
             exc = RuntimeError(body)
@@ -526,6 +540,19 @@ class ScreenTest(unittest.TestCase):
             self.assertEqual([c["value"] for c in saved["cells"]], ["見出し1", "〈仮名1〉", 20])
             self.assertNotIn("サンプル2", json.dumps(saved, ensure_ascii=False))
             command_dialog.assert_called_once()
+
+    def test_saves_and_unsaved_choices_are_recorded_for_the_report_to_the_ai(self):
+        self.load()
+        self.click(1, 1)
+        with tempfile.TemporaryDirectory() as directory, \
+             mock.patch.object(CellReview, "confirm_values", return_value=True), \
+             mock.patch.object(CellReview, "choose_destination", return_value=str(Path(directory) / "r.json")), \
+             mock.patch.object(rc, "CommandDialog"):
+            self.app.save()
+        self.assertEqual(self.app.saves, [(SID, frozenset({("名簿", 1, 1)}))])
+        self.click(2, 1)                                 # chosen after the save, never saved
+        saved ={key for key, _m in self.app.saved_keys}
+        self.assertEqual(len({k for k, _m in self.app.store.selected_keys()} - saved), 1)
 
     def test_declining_the_final_confirmation_writes_nothing(self):
         self.load()

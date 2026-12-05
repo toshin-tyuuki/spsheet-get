@@ -1102,6 +1102,8 @@ class CellReview:
         self.current: SheetInfo | None = None
         self.request_id = 0
         self.saved_keys: frozenset = frozenset()
+        self.saves: list[tuple[str, frozenset]] = []  # (spreadsheet ID, cells) of every file written
+        self.unsaved_at_close = 0
         self._badges: tuple = ()
         self.id_text = tk.StringVar()
         self.range_text = tk.StringVar()
@@ -1492,6 +1494,7 @@ class CellReview:
             self.status.set(f"保存に失敗しました（{type(exc).__name__}）")
             return
         self.saved_keys = self.store.selected_keys()
+        self.saves.append((self.store.spreadsheet_id, frozenset(key for key, _masked in self.saved_keys)))
         saved = Path(destination)
         self.status.set(f"承認した {len(payload['cells'])} 件を保存しました: {saved}")
         CommandDialog(self.root, saved, len(payload["cells"]), follow_up_command(self.store.spreadsheet_id, saved))
@@ -1501,15 +1504,42 @@ class CellReview:
             "確認", f"選択中の {self.store.count} 件は，まだ保存されていません．閉じますか？", parent=self.root,
         ):
             return
+        saved_cells = {key for key, _masked in self.saved_keys}
+        self.unsaved_at_close = len({key for key, _masked in self.store.selected_keys()} - saved_cells)
         self.root.destroy()
+
+
+def outcome_report(suggestion: Suggestion, saves: list, unsaved: int) -> str:
+    """What became of the AI's suggestion, for the AI: whether anything was saved and how much of each
+    suggested range. No cell values and no file path (the person names the file), only counts."""
+    mine = [keys for sid, keys in saves if suggestion.spreadsheet_id in (None, sid)]
+    union = set().union(*mine) if mine else set()
+    lines = ["review-cells の結果（セルの値とファイルの場所は含まない）:"]
+    lines.append(f"- 保存: {len(mine)} 回，計 {len(union)} セル" if mine else "- 保存: なし（保存せずに閉じた，または別のスプレッドシートだけを保存した）")
+    inside: set = set()
+    for requested in suggestion.ranges:
+        cells = {key for key in union if key[0] == requested.sheet
+                 and requested.first_row <= key[1] <= requested.last_row
+                 and requested.first_col <= key[2] <= requested.last_col}
+        inside |= cells
+        lines.append(f"- 提案 {requested.a1}: " + (f"{len(cells)}/{requested.size} セルを保存" if cells else "保存なし"))
+    if suggestion.ranges and union - inside:
+        lines.append(f"- 提案範囲の外で保存: {len(union - inside)} セル")
+    if unsaved:
+        lines.append(f"- 保存されないまま閉じた選択: {unsaved} 件")
+    if mine:
+        lines.append("- 保存したファイルは，人にファイル名を示してもらってから `--reviewed-cells` で使う")
+    return "\n".join(lines)
 
 
 def main(argv=None, prog=None) -> None:
     parser = build_parser(prog)
     suggestion = suggestion_from_args(parser, parser.parse_args(argv))
     root = tk.Tk()
-    CellReview(root, suggestion=suggestion)
+    app = CellReview(root, suggestion=suggestion)
     root.mainloop()
+    if suggestion != Suggestion():  # launched with a proposal: tell the one who made it what came of it
+        print(outcome_report(suggestion, app.saves, app.unsaved_at_close))
 
 
 if __name__ == "__main__":
