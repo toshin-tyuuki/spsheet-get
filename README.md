@@ -13,7 +13,7 @@ uv sync --locked
 uv run --locked --no-sync spsheet-get structure スプレッドシートID -o output/structure.json
 ```
 
-`spsheet-get` には4つのコマンドがある．`structure` は数式・構造の抽出，`review-cells` は人がセルを選ぶ画面，`review-output` はJSONを渡す前の確認，`check` は保存したJSONが既定出力かどうかの判定（値は表示しない）である．各コマンドは `--help` でオプションを確認できる．
+`spsheet-get` には5つのコマンドがある．`structure` は数式・構造の抽出，`review-cells` は人がセルを選ぶ画面，`review-output` はJSONを渡す前の確認，`check` は保存したJSONが既定出力かどうかの判定（値は表示しない），`show` は保存したJSONを概要やシート単位で読むためのものである．各コマンドは `--help` でオプションを確認できる．
 
 `-o` は新しいファイルへ保存し，既存のファイルは上書きしない．親フォルダは自動で作る．省略すると標準出力へ出す．
 
@@ -37,13 +37,22 @@ uv run --locked --no-sync spsheet-get structure スプレッドシートID -o ou
 - `--follow-id 取込元ID` を指定すると，そのIDが `IMPORTRANGE` で参照されている場合だけ再帰的に読み取る．許可するIDごとに繰り返し指定する．参照先に閲覧権限が必要．
 - 数式・入力規則の取得は既定でシートごとに全行を1回で読む．500行以下では自動分割しない．500行を超えるシートで503が返ると，全範囲を1回再試行し，再試行も503/504またはタイムアウトなら500行ずつに分割する．504またはタイムアウトの場合は再試行せず分割する．他のエラーや分割後のエラーはそのまま報告される．`--chunk-rows N` を明示すると，全範囲取得や自動fallbackを使わず，常にN行ずつ読む．
 
-出力は `format_version: 2` のJSONで，AIが読みやすいよう1項目を1行に書く．各シートは `name`，`rows`，`cols` と，次のセクションを持つ．該当がないセクションは省略するので，「ないこと」は「見つからなかった」と読む．
+出力は `format_version: 2` のJSONで，AIが読みやすいよう1項目を1行に書く．各スプレッドシートの先頭に `overview` があり，シートごとに大きさ，数式とエラーの数，参照先のシート名を1行で示す．各シートは `name`，`rows`，`cols` と，次のセクションを持つ．該当がないセクションは省略するので，「ないこと」は「見つからなかった」と読む．
 
 - `formulas`: 式の位置を基準に相対参照を正規化して同じ形の式を集約した結果．`formula` は代表式，`count` は式のセル数，`ranges` は実際に式が入力された位置である．
 - `errors`: エラーの種別・件数 `count`・セル範囲 `ranges`．範囲が20を超える種別は，セル数の多い範囲20個だけを `ranges` に残し，省いた個数を `ranges_omitted`，列ごとのセル数を `by_column` に示す．`count` は常に全体の件数である．
 - `data_validations`，`conditional_formats`: 規則の `type`，`values`，適用範囲 `ranges`．書式は `format`，グラデーションは `gradient` に入る．範囲はA1形式で，条件付き書式と名前付き範囲にはシート名が付く．
 
-`ARRAYFORMULA` などが計算結果を展開する範囲は示さない．欠落や不整合の判定はこの出力と業務上の構造を照合して行う．v2より前の出力（`format_version` がないもの）も `review-output` と `check` で読める．
+`ARRAYFORMULA` などが計算結果を展開する範囲は示さない．欠落や不整合の判定はこの出力と業務上の構造を照合して行う．v2より前の出力（`format_version` がないもの）も `review-output`，`check`，`show` で読める．
+
+大きい出力は，全体を読まずに `show` で部分的に読む．
+
+```text
+uv run --locked --no-sync spsheet-get show output/structure.json
+uv run --locked --no-sync spsheet-get show output/structure.json --sheet "シート名"
+```
+
+1つ目は `overview` を表にして示す．2つ目は指定したシートの数式（`範囲 ×件数  数式` の1行ずつ），参照先，エラー，入力規則，条件付き書式をテキストで示す．`--sheet` は繰り返し指定でき，`--json` でJSONでも出せる．`show` は既定出力だけを表示し，見出しや承認済みセルを含むファイルは，人が示したものを直接読む．
 
 依存関係は静的に読めるシート参照と `IMPORTRANGE` を記録する．`INDIRECT`・`OFFSET` などを使う動的参照は別に示す．複雑な式や文字列で組み立てられる参照先は自動的に確定できない．検出した未対応の式は `formula_analysis_issues` に位置と理由を記録し，異なる位置の式を無理に同一グループへまとめない．未対応の構文がすべて検出されるとは限らない．`unfollowed_import_ids` は参照が見つかったが取得しなかったIDを，`failed_imports` は取得に失敗した参照先を示す．
 

@@ -38,7 +38,7 @@ CATEGORIES = (
     ("other", "未分類の文字列（入力規則・書式の中）"),
 )
 KNOWN_TOP = {"format_version", "extracted_at_utc", "spreadsheets", "unfollowed_import_ids", "failed_imports", "reviewed_cells"}
-KNOWN_SPREADSHEET = {"spreadsheet_id", "title", "named_ranges", "sheets", "headers"}
+KNOWN_SPREADSHEET = {"spreadsheet_id", "title", "overview", "named_ranges", "sheets", "headers"}
 KNOWN_SHEET = {
     "name", "type", "hidden", "rows", "cols", "frozen_rows", "frozen_cols", "extra_properties",
     "conditional_formats", "data_validations", "dependencies", "dynamic_references",
@@ -169,6 +169,11 @@ def collect(document) -> Report:
         for named in spreadsheet.get("named_ranges", []) or []:
             if isinstance(named, dict):
                 report.add("named_range", named.get("name"))
+        for item in spreadsheet.get("overview", []) or []:
+            if isinstance(item, dict):
+                report.add("sheet", item.get("sheet"), "概要")
+                for name in item.get("refers_to", []) or []:
+                    report.add("sheet", name, "概要")
         for header in spreadsheet.get("headers", []) or []:
             if isinstance(header, dict):
                 report.add("header", header.get("value"), f"{header.get('sheet')}!{header.get('cell')}")

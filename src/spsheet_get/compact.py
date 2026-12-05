@@ -3,6 +3,8 @@
 ``to_v2`` rewrites the extractor's raw result (v1) without dropping facts:
 
 - the comparison key ``normalized`` is left out (it is derived from ``formula``);
+- each spreadsheet gets an ``overview``: one line per sheet (size, formula and
+  error counts, what it refers to), so a reader can pick the sheets to open;
 - sheet properties are flattened to ``name``/``rows``/``cols`` plus the few that differ from the default;
 - data validations and conditional formats lose the API's nesting, and their
   ranges become A1 notation with the sheet name;
@@ -206,14 +208,46 @@ def _sheet(sheet: dict, titles: dict) -> dict:
     return out
 
 
+def _total(items, key: str) -> int:
+    return sum(item[key] for item in items if isinstance(item, dict) and isinstance(item.get(key), int) and not isinstance(item[key], bool))
+
+
+def overview_item(sheet: dict) -> dict:
+    """One line about a v2 sheet: size, how many formulas and errors, and what it refers to."""
+    formulas = sheet.get("formulas") or []
+    item = {"sheet": sheet.get("name")}
+    for key in ("rows", "cols"):
+        if key in sheet:
+            item[key] = sheet[key]
+    item["formula_groups"] = len(formulas)
+    item["formula_cells"] = _total(formulas, "count")
+    item["error_cells"] = _total(sheet.get("errors") or [], "count")
+    references = [dep.get("reference") for dep in sheet.get("dependencies") or [] if isinstance(dep, dict)]
+    refers_to = list(dict.fromkeys(ref for ref in references if isinstance(ref, str)))
+    if refers_to:
+        item["refers_to"] = refers_to
+    imports = sum(isinstance(ref, dict) for ref in references)
+    if imports:
+        item["imports"] = imports
+    if sheet.get("dynamic_references"):
+        item["dynamic_cells"] = len(sheet["dynamic_references"])
+    if sheet.get("formula_analysis_issues"):
+        item["unparsed_cells"] = len(sheet["formula_analysis_issues"])
+    return item
+
+
 def _spreadsheet(spreadsheet: dict) -> dict:
     titles = {}
     for sheet in spreadsheet.get("sheets", []) if isinstance(spreadsheet.get("sheets"), list) else []:
         props = sheet.get("properties") if isinstance(sheet, dict) else None
         if isinstance(props, dict) and isinstance(props.get("title"), str):
             titles[props.get("sheetId", 0)] = props["title"]
+    sheets = [_sheet(sheet, titles) if isinstance(sheet, dict) else sheet for sheet in spreadsheet.get("sheets", [])] \
+        if isinstance(spreadsheet.get("sheets"), list) else None
     out = {}
     for key, value in spreadsheet.items():
+        if key in ("named_ranges", "sheets") and sheets is not None and "overview" not in out:
+            out["overview"] = [overview_item(sheet) for sheet in sheets if isinstance(sheet, dict)]
         if key == "named_ranges" and isinstance(value, list):
             if value:
                 out[key] = [
@@ -221,8 +255,8 @@ def _spreadsheet(spreadsheet: dict) -> dict:
                     if isinstance(item, dict) and "range" in item else item
                     for item in value
                 ]
-        elif key == "sheets" and isinstance(value, list):
-            out[key] = [_sheet(sheet, titles) if isinstance(sheet, dict) else sheet for sheet in value]
+        elif key == "sheets" and sheets is not None:
+            out[key] = sheets
         else:
             out[key] = value
     return out
@@ -259,6 +293,10 @@ def _dump(value, depth: int) -> str:
     return "[\n" + ",\n".join(pad + _dump(item, depth + 1) for item in value) + "\n" + close + "]"
 
 
-def dumps(document) -> str:
-    """JSON text with one line per item (valid JSON, ends with a newline)."""
-    return _dump(document, 0) + "\n"
+def dumps(document, depth: int = 0) -> str:
+    """JSON text with one line per item (valid JSON, ends with a newline).
+
+    ``depth`` is where ``document`` sits in a full output (a sheet is at 4), so that a part
+    is laid out the same way as it is inside the whole.
+    """
+    return _dump(document, depth) + "\n"

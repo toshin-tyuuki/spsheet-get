@@ -37,6 +37,7 @@ uv sync --locked
 | `review-cells` | 人がセルの値を画面で選んで保存する（7） |
 | `review-output` | 保存したJSONに含まれる文字列を，AIへ渡す前に確認する（9） |
 | `check` | 保存したJSONが既定出力かどうかを1行で答える．値は表示しない（9） |
+| `show` | 保存したJSONを概要やシート単位で読む（9） |
 
 `uv run --locked --no-sync spsheet-get structure --help` のように `--help` を付けると，各コマンドのオプションを確認できる（Sheetsには接続しない）．
 
@@ -112,10 +113,20 @@ uv run --locked --no-sync spsheet-get check output/structure.json
 
 見出し，承認済みセル，参照先の追加取得，知らない項目のいずれかがあれば「既定出力ではない」と理由を示し，終了コード1で終わる．既定出力なら終了コード0である．構造だけを見る判定で，数式内の文字列や条件値のような内容の安全性は保証しない．
 
+大きいJSONは，`show` でシート一覧（概要）を見てから，必要なシートだけ読むとよい．AIにもこの順で読ませる．
+
+```text
+uv run --locked --no-sync spsheet-get show output/structure.json
+uv run --locked --no-sync spsheet-get show output/structure.json --sheet "シート名"
+```
+
+`show` は既定出力だけを表示する．シートの数式は `範囲 ×件数  数式` の1行ずつで，JSONのエスケープがなく読みやすい．
+
 JSONをテキストエディタで開く場合の，主な項目は次のとおり．
 
 | 項目 | 内容 |
 | --- | --- |
+| `overview` | シートごとの大きさ・数式とエラーの数・参照先を1行で示す一覧． |
 | `sheets` | シートごとに `name`・`rows`・`cols` と，各セクションの抽出結果．該当がないセクションは省略される． |
 | `formulas` | 似た数式を相対参照でまとめたものと，実際に数式があるセルの範囲． |
 | `errors` | エラーになっているセルの種別・範囲・件数．範囲が多い種別は主な20範囲と列ごとの件数に絞る．エラーのメッセージは含まない． |
