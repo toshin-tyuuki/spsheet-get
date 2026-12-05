@@ -6,7 +6,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
-from spsheet_get import check
+from spsheet_get import check, compact
 from test_review_output import real_structure_output
 
 
@@ -21,6 +21,12 @@ def run_check(document=None, raw=None):
         with redirect_stdout(out), redirect_stderr(err):
             code = check.main([str(path)])
     return code, out.getvalue(), err.getvalue()
+
+
+def compact_overview_with_extra(document):
+    converted = compact.to_v2(copy.deepcopy(document))
+    converted["spreadsheets"][0]["overview"][0]["note"] = "x"
+    return converted
 
 
 class CheckTest(unittest.TestCase):
@@ -50,6 +56,20 @@ class CheckTest(unittest.TestCase):
                 code, out, err = run_check(document)
                 self.assertEqual((code, err), (1, ""))
                 self.assertIn(reason, out)
+
+    def test_extra_keys_inside_items_are_not_default(self):
+        sheet = lambda document: document["spreadsheets"][0]["sheets"][0]
+        formulas = copy.deepcopy(self.document)
+        sheet(formulas)["formulas"][0]["sample_value"] = "山田太郎"
+        errors = copy.deepcopy(self.document)
+        sheet(errors)["errors"] = [{"type": "N_A", "count": 1, "ranges": ["A1"], "cell_text": "x"}]
+        overview = compact_overview_with_extra(self.document)
+        for name, document in (("formulas", formulas), ("errors", errors), ("overview", overview)):
+            with self.subTest(name=name):
+                code, out, _ = run_check(document)
+                self.assertEqual(code, 1)
+                self.assertIn("知らない項目", out)
+                self.assertNotIn("山田", out)
 
     def test_output_never_contains_content_or_unknown_key_names(self):
         document = copy.deepcopy(self.document)

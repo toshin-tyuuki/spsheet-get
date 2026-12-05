@@ -45,6 +45,16 @@ KNOWN_SHEET = {
     "formulas", "formula_analysis_issues", "errors", "setting_dependencies", "grid_extraction",
 }
 RULE_NON_TEXT = {"ranges", "type", "strict", "dropdown"}
+# Keys an item of each list may have. Validations and conditional formats are free-form, but their text is always listed.
+KNOWN_ITEM_KEYS = {
+    "formulas": {"formula", "count", "ranges"},
+    "errors": {"type", "count", "ranges", "ranges_omitted", "by_column"},
+    "dependencies": {"reference", "ranges"},
+    "formula_analysis_issues": {"cell", "unparsed", "warnings"},
+    "setting_dependencies": {"location", "dependencies"},
+}
+KNOWN_OVERVIEW_KEYS = {"sheet", "rows", "cols", "formula_groups", "formula_cells", "error_cells",
+                       "refers_to", "imports", "dynamic_cells", "unparsed_cells"}
 ENUM_LIKE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 FLAGS = (
     ("メール", re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")),
@@ -171,6 +181,8 @@ def collect(document) -> Report:
                 report.add("named_range", named.get("name"))
         for item in spreadsheet.get("overview", []) or []:
             if isinstance(item, dict):
+                for key in item.keys() - KNOWN_OVERVIEW_KEYS:
+                    report.note_unknown(f"overview の項目 {key}")
                 report.add("sheet", item.get("sheet"), "概要")
                 for name in item.get("refers_to", []) or []:
                     report.add("sheet", name, "概要")
@@ -185,6 +197,10 @@ def collect(document) -> Report:
             for key in sheet:
                 if key not in KNOWN_SHEET:
                     report.note_unknown(f"シート内の項目 {key}")
+            for section, allowed in KNOWN_ITEM_KEYS.items():
+                for item in sheet.get(section) or []:
+                    for key in (item.keys() - allowed if isinstance(item, dict) else ()):
+                        report.note_unknown(f"シートの {section} の項目 {key}")
             title = sheet.get("name") if isinstance(sheet.get("name"), str) else ""
             report.add("sheet", title)
             _add_rule_text(report, "other", sheet.get("extra_properties"), f"{title} のシート設定")

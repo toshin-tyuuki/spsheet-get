@@ -1,5 +1,7 @@
 import io
 import json
+import shutil
+import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -69,6 +71,27 @@ class OutputOptionTest(unittest.TestCase):
             self.assertEqual(path.read_text(encoding="utf-8"), "keep")
         self.assertEqual(code, 2)
         self.assertIn("already exists", err)
+
+    def test_unusable_output_folder_fails_before_any_api_call(self):
+        with tempfile.TemporaryDirectory() as directory:
+            blocker = Path(directory) / "output"
+            blocker.write_text("not a folder", encoding="utf-8")
+            http = FakeHTTP()
+            client = type("Client", (), {"http_client": http})()
+            with mock.patch.object(s.gspread, "service_account", return_value=client):
+                code, _, err = run_cli("structure", SID, "-o", str(blocker / "x.json"))
+        self.assertEqual((code, http.calls), (2, []))
+        self.assertIn("cannot create the output folder", err)
+
+    @unittest.skipUnless(shutil.which("git"), "git is not installed")
+    def test_warns_only_when_git_does_not_ignore_the_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            subprocess.run(["git", "init", "-q", directory], check=True)
+            (Path(directory) / ".gitignore").write_text("kept/\n", encoding="utf-8")
+            _, _, plain = self.run_structure("-o", str(Path(directory) / "out.json"))
+            _, _, ignored = self.run_structure("-o", str(Path(directory) / "kept" / "out.json"))
+        self.assertIn("Git does not ignore", plain)
+        self.assertNotIn("Warning", ignored)
 
     def test_failed_extraction_leaves_no_file_and_exits_with_1(self):
         with tempfile.TemporaryDirectory() as directory:

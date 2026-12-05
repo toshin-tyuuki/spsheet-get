@@ -7,6 +7,7 @@ import json
 import math
 import re
 import socket
+import subprocess
 import sys
 from collections import defaultdict, deque
 from datetime import datetime, timezone
@@ -361,8 +362,13 @@ def main(argv=None, prog=None):
     if (args.chunk_rows is not None and args.chunk_rows < 1) or any(not ID.fullmatch(i) for i in [args.spreadsheet_id, *args.follow_id]):
         parser.error("spreadsheet IDs or chunk size are invalid")
     output_path = Path(args.output) if args.output else None
-    if output_path is not None and output_path.exists():
-        parser.error(f"output file already exists: {output_path}")
+    if output_path is not None:
+        if output_path.exists():
+            parser.error(f"output file already exists: {output_path}")
+        try:  # before any API call, so a bad path does not waste a whole extraction
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            parser.error(f"cannot create the output folder ({type(exc).__name__}): {output_path.parent}")
     reviewed_cells = load_reviewed_cells(Path(args.reviewed_cells), args.spreadsheet_id) if args.reviewed_cells else None
     client = gspread.service_account(scopes=[READONLY])
     pending = deque([args.spreadsheet_id])
@@ -394,13 +400,24 @@ def main(argv=None, prog=None):
     if output_path is None:
         sys.stdout.write(text)
         return
-    output_path.parent.mkdir(parents=True, exist_ok=True)
     try:
         with output_path.open("x", encoding="utf-8", newline="\n") as handle:
             handle.write(text)
     except FileExistsError:
         parser.error(f"output file already exists: {output_path}")
     print(f"Saved: {output_path}", file=sys.stderr)
+    warn_if_not_git_ignored(output_path)
+
+
+def warn_if_not_git_ignored(path: Path) -> None:
+    """The output holds sheet names and formulas: say so when `git add` would pick it up."""
+    try:
+        ignored = subprocess.run(["git", "check-ignore", "-q", "--", path.name], cwd=path.parent,
+                                 capture_output=True, timeout=5).returncode
+    except (OSError, subprocess.SubprocessError):
+        return
+    if ignored == 1:  # 0: ignored, 128: not in a Git repository
+        print(f"Warning: Git does not ignore {path}. It holds sheet names and formulas; do not commit it.", file=sys.stderr)
 
 
 def failure_summary(exc: Exception) -> str:
