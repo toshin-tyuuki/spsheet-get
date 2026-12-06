@@ -96,7 +96,7 @@ cp -R .agents/skills/spsheet-get/. "$skill_parent/spsheet-get/"
 - **Claude Code**：`/skills` で一覧を確認し，`/spsheet-get` で呼び出す．表示されない場合は `/reload-skills` を実行する．
 - **Antigravity**：CustomizationsのSkills一覧またはCLIの `/skills` で確認し，`/spsheet-get` で呼び出す．表示されない場合は新しい会話を開始する．
 
-初回はスプレッドシートIDと本体の保存先を伝える．別の作業フォルダから使う場合，本体の保存先は `uv --project` に使われる．サービスアカウント鍵の内容をAIに渡す必要はない．
+初回はスプレッドシートIDと本体の保存先を伝える．別の作業フォルダから使う場合，本体の保存先は `uv run --directory` に使われる．サービスアカウント鍵の内容をAIに渡す必要はない．
 
 ```text
 spsheet-getを使い，このスプレッドシートの数式と構造を調べて．

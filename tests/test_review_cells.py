@@ -554,6 +554,21 @@ class ScreenTest(unittest.TestCase):
         saved ={key for key, _m in self.app.saved_keys}
         self.assertEqual(len({k for k, _m in self.app.store.selected_keys()} - saved), 1)
 
+    def test_a_cell_chosen_again_with_another_masking_counts_as_unsaved(self):
+        self.load()
+        self.click(1, 1)                                 # the name column holds strings: saved as they are
+        with tempfile.TemporaryDirectory() as directory, \
+             mock.patch.object(CellReview, "confirm_values", return_value=True), \
+             mock.patch.object(CellReview, "choose_destination", return_value=str(Path(directory) / "r.json")), \
+             mock.patch.object(rc, "CommandDialog"):
+            self.app.save()
+        key = ("名簿", 1, 1)
+        self.app.store.set_selected([key], False)
+        self.app.store.set_selected([key], True, masked=True)
+        with mock.patch.object(rc.messagebox, "askokcancel", return_value=True), mock.patch.object(self.app.root, "destroy"):
+            self.app.on_close()
+        self.assertEqual(self.app.unsaved_at_close, 1)
+
     def test_declining_the_final_confirmation_writes_nothing(self):
         self.load()
         self.click(1, 1)

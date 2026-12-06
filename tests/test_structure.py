@@ -131,6 +131,21 @@ class StructureTest(unittest.TestCase):
             s.main()
         self.assertEqual(json.loads(raw.getvalue().decode("utf-8"))["spreadsheets"][0]["title"], "対象")
 
+    def test_a_followed_spreadsheet_that_fails_is_recorded_and_warned_about(self):
+        root, child = "abcdefghijklmnopqrstuv", "b" * 22
+
+        def inspect(_client, spreadsheet_id, _args, _progress=None):
+            if spreadsheet_id == child:
+                raise RuntimeError("no access")
+            return {"spreadsheet_id": root, "title": "対象", "sheets": []}, {child}
+
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(s, "inspect_one", side_effect=inspect), mock.patch.object(s.gspread, "service_account"), \
+                mock.patch.object(sys, "stdout", out), mock.patch.object(sys, "stderr", err):
+            s.main([root, "--follow-id", child])  # exit code stays 0, so the warning is the signal
+        self.assertEqual(json.loads(out.getvalue())["failed_imports"], [{"spreadsheet_id": child, "error": "RuntimeError"}])
+        self.assertIn("could not be read", err.getvalue())
+
     def test_unparsed_formula_is_reported(self):
         sheet = {}
         with mock.patch.object(s, "dependencies", return_value={"sheets": [], "imports": [], "dynamic": False, "unparsed": True, "parse_warnings": ["unsupported_reference_syntax"]}):

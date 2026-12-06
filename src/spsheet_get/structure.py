@@ -407,6 +407,8 @@ def main(argv=None, prog=None):
     if args.mask_ids:
         result = mask_ids(result)
     text = compact.dumps(compact.to_v2(result))
+    if result.get("failed_imports"):  # the exit code stays 0: the root was read and is saved
+        print(f"Warning: {len(result['failed_imports'])} followed spreadsheet(s) could not be read; see failed_imports. The output is incomplete.", file=sys.stderr)
     if output_path is None:
         sys.stdout.write(text)
         return

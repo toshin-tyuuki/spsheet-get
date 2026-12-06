@@ -1504,8 +1504,7 @@ class CellReview:
             "確認", f"選択中の {self.store.count} 件は，まだ保存されていません．閉じますか？", parent=self.root,
         ):
             return
-        saved_cells = {key for key, _masked in self.saved_keys}
-        self.unsaved_at_close = len({key for key, _masked in self.store.selected_keys()} - saved_cells)
+        self.unsaved_at_close = len(self.store.selected_keys() - self.saved_keys)  # a cell chosen again with another masking counts
         self.root.destroy()
 
 

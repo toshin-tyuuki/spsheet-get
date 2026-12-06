@@ -248,9 +248,9 @@ def collect(document) -> Report:
     return report
 
 
-def _quote(text: str, limit: int = 70) -> str:
+def _quote(text: str, limit: int | None = 70) -> str:
     shown = json.dumps(text, ensure_ascii=False)
-    return shown if len(shown) <= limit else shown[: limit - 1] + "…"
+    return shown if limit is None or len(shown) <= limit else shown[: limit - 1] + "…"
 
 
 def _locations(entry: Entry) -> str:
@@ -297,7 +297,7 @@ def render(report: Report, limit: int = 40, show_all: bool = False, source: str 
     if flagged:
         lines.append(f"--- ⚠ 個人情報の可能性がある値（{len(flagged)} 件）---")
         for label, text, found, entry in flagged[: None if show_all else limit]:
-            lines.append(f"  ⚠ [{label}] {_quote(text)}  （{'・'.join(found)}）  {_locations(entry)}")
+            lines.append(f"  ⚠ [{label}] {_quote(text, None if show_all else 70)}  （{'・'.join(found)}）  {_locations(entry)}")
         if not show_all and len(flagged) > limit:
             lines.append(f"  …ほか {len(flagged) - limit} 件（--all で全件）")
         lines.append("")
@@ -311,7 +311,7 @@ def render(report: Report, limit: int = 40, show_all: bool = False, source: str 
         for text, entry in ordered[: None if show_all else limit]:
             times = f" ×{entry.count}" if entry.count > 1 else ""
             where = _locations(entry)
-            lines.append(f"  {_quote(text)}{times}" + (f"   {where}" if where else ""))
+            lines.append(f"  {_quote(text, None if show_all else 70)}{times}" + (f"   {where}" if where else ""))
         if not show_all and len(ordered) > limit:
             lines.append(f"  …ほか {len(ordered) - limit} 種類（--all で全件）")
         lines.append("")
@@ -319,7 +319,7 @@ def render(report: Report, limit: int = 40, show_all: bool = False, source: str 
     if report.reviewed:
         lines.append(f"--- 承認済みセル値（{len(report.reviewed)} 件．人が選んで保存したもの）---")
         for item in report.reviewed[: None if show_all else limit]:
-            value = _quote(str(item.get("value")), 60) if item.get("value_type") == "string" else str(item.get("value"))
+            value = _quote(str(item.get("value")), None if show_all else 60) if item.get("value_type") == "string" else str(item.get("value"))
             lines.append(f"  {item.get('sheet')}!{item.get('cell')}  {item.get('value_type')}  {value}")
         if not show_all and len(report.reviewed) > limit:
             lines.append(f"  …ほか {len(report.reviewed) - limit} 件（--all で全件）")

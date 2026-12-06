@@ -176,6 +176,7 @@ class RenderTest(unittest.TestCase):
         text = ro.render(ro.collect(document))
         self.assertNotIn("長い" * 100, text)
         self.assertIn("…", text)
+        self.assertIn("長い" * 200, ro.render(ro.collect(document), show_all=True))  # --all does not cut a value
 
     def test_empty_structure_says_nothing_was_found(self):
         text = ro.render(ro.collect({"spreadsheets": []}))
