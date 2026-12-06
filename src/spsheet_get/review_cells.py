@@ -274,6 +274,8 @@ def extract_spreadsheet_id(text: str) -> str | None:
 
 MAX_SUGGESTIONS = 12
 MAX_REASON = 200
+# The saved path is shown in a command the person may paste into a shell: no quote, $, backtick or ; from the AI.
+SAFE_SAVE_AS = re.compile(r"[\w .\-/\\:~]+")
 
 
 @dataclass(frozen=True)
@@ -294,7 +296,7 @@ def build_parser(prog=None) -> argparse.ArgumentParser:
                     "The options only pre-fill suggestions; the person loads, selects and saves.",
     )
     parser.add_argument("--id", dest="spreadsheet_id", metavar="ID_OR_URL",
-                        help="spreadsheet ID or URL to pre-fill (nothing is loaded until the person presses the button)")
+                        help="spreadsheet ID or URL; the screen reads it as soon as it opens")
     parser.add_argument("--suggest", action="append", default=[], metavar="RANGE",
                         help="range to offer as a button, e.g. \"'Sheet1'!A1:D1\" (repeatable)")
     parser.add_argument("--reason", default="", help=f"why these ranges are needed, shown to the person ({MAX_REASON} characters)")
@@ -320,6 +322,8 @@ def suggestion_from_args(parser: argparse.ArgumentParser, args: argparse.Namespa
     reason = re.sub(r"\s+", " ", args.reason).strip()
     if len(reason) > MAX_REASON:
         parser.error(f"--reason は{MAX_REASON}文字までです")
+    if args.save_as and not SAFE_SAVE_AS.fullmatch(args.save_as):
+        parser.error("--save-as: 使える文字は，文字・数字・空白と . - _ / \\ : ~ です")
     return Suggestion(spreadsheet_id, tuple(ranges), reason, Path(args.save_as) if args.save_as else None)
 
 
@@ -528,11 +532,17 @@ def write_payload(destination: str | Path, payload: dict) -> None:
         output.write("\n")
 
 
+def quoted(path: Path) -> str:
+    """Single quotes keep $ and backticks literal in both PowerShell and sh; a path with a quote gets double quotes."""
+    text = str(path)
+    return f'"{text}"' if any(char in text for char in "'‘’‚‛") else f"'{text}'"
+
+
 def follow_up_command(spreadsheet_id: str, saved: Path) -> str:
     result = saved.with_name(f"structure-{saved.name}")
     return (
         f'uv run --locked --no-sync spsheet-get structure {spreadsheet_id} '
-        f'--reviewed-cells "{saved}" -o "{result}"'
+        f'--reviewed-cells {quoted(saved)} -o {quoted(result)}'
     )
 
 

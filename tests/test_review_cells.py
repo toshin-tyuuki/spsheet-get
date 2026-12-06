@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import math
 import os
@@ -202,8 +204,17 @@ class PureHelperTest(unittest.TestCase):
             self.assertEqual(json.loads(destination.read_text(encoding="utf-8"))["cells"], [])
             command = follow_up_command(SID, destination)
             self.assertIn("spsheet-get structure", command)
-            self.assertIn(f'--reviewed-cells "{destination}"', command)
-            self.assertIn(f'-o "{destination.with_name("structure-reviewed.json")}"', command)
+            self.assertIn(f"--reviewed-cells '{destination}'", command)
+            self.assertIn(f"-o '{destination.with_name('structure-reviewed.json')}'", command)
+            self.assertIn("'$(calc) `x.json'", follow_up_command(SID, Path("$(calc) `x.json")))  # nothing expands inside single quotes
+
+    def test_save_as_from_the_ai_refuses_characters_a_shell_would_act_on(self):
+        parser = rc.build_parser()
+        for good in ("output/reviewed-cells.json", r"C:\work\確認 1.json", "~/out/a_b-c.json"):
+            self.assertEqual(rc.suggestion_from_args(parser, parser.parse_args(["--save-as", good])).save_as, Path(good))
+        for bad in ("x$(calc).json", "a`b.json", 'a";calc;".json', "a'b.json", "a;b.json", "a\nb.json"):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                rc.suggestion_from_args(parser, parser.parse_args(["--save-as", bad]))
 
 
 def string(sheet, a1, value):
