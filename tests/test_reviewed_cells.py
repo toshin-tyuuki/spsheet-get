@@ -65,6 +65,17 @@ class ReviewedCellsTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "valid UTF-8 JSON"):
                 s.load_reviewed_cells(path, SPREADSHEET_ID)
 
+    def test_a_bad_reviewed_cells_file_is_explained_and_exits_with_the_usage_code(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.write_document(directory, [record("A1", "input", "boolean", 1)])
+            err = io.StringIO()
+            with mock.patch.object(s.gspread, "service_account") as account, \
+                 mock.patch.object(s.sys, "stderr", err), self.assertRaises(SystemExit) as raised:
+                s.main([SPREADSHEET_ID, "--reviewed-cells", str(path)])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("--reviewed-cells: reviewed-cells value does not match its declared type", err.getvalue())
+        account.assert_not_called()
+
     def test_main_merges_reviewed_cells_without_cell_fetch_and_keeps_headers(self):
         http = FakeHTTP()
         client = type("Client", (), {"http_client": http})()

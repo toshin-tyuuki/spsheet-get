@@ -72,6 +72,11 @@ class ShowCommandTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)["name"], "評価_山田")
 
+    def test_several_sheets_as_json_form_one_valid_array(self):
+        code, out, _ = run_show(self.document, "--sheet", "名簿", "--sheet", "評価_山田", "--json")
+        self.assertEqual(code, 0)
+        self.assertEqual([sheet["name"] for sheet in json.loads(out)], ["名簿", "評価_山田"])
+
     def test_unknown_sheet_and_non_default_files_are_refused(self):
         code, out, err = run_show(self.document, "--sheet", "山田の秘密")
         self.assertEqual((code, out), (2, ""))

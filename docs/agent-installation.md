@@ -108,7 +108,7 @@ spsheet-get本体: <本体の保存先>
 
 ## 4. 操作ルールを権限設定で補う（任意）
 
-[AGENTS.md](../AGENTS.md) の規則は，同じOSアカウントでの運用ルールであり，技術的なアクセス制御ではない．使うAIツールが権限設定を持つなら，主な禁止事項（`--header`・`--follow-id` の実行，認証鍵の読み取り，実シートの直接取得，承認データの編集）を，次の設定で一部補える．完全な遮断ではない．
+[AGENTS.md](../AGENTS.md) の規則は，同じOSアカウントでの運用ルールであり，技術的なアクセス制御ではない．使うAIツールが権限設定を持つなら，主な禁止事項（`--header`・`--follow-id` と `review-output` の実行，認証鍵の読み取り，実シートの直接取得，承認データの編集）を，次の設定で一部補える．完全な遮断ではない．
 
 Claude Codeでは，このリポジトリの [.claude/settings.json](../.claude/settings.json) に同梱している．内容は次のとおりである．
 
@@ -124,6 +124,8 @@ Claude Codeでは，このリポジトリの [.claude/settings.json](../.claude/
       "Bash(*googleapis.com*)",
       "PowerShell(*gspread*)",
       "PowerShell(*googleapis.com*)",
+      "Bash(*review-output*)",
+      "PowerShell(*review-output*)",
       "Read(~/.config/gspread/**)",
       "Read(~/AppData/Roaming/gspread/**)",
       "Read(**/service_account*.json)",
@@ -132,7 +134,8 @@ Claude Codeでは，このリポジトリの [.claude/settings.json](../.claude/
       "Read(**/token.json)",
       "Read(**/*.pem)",
       "Read(**/*.key)",
-      "Edit(/output/reviewed-cells*.json)"
+      "Edit(/output/reviewed-cells*.json)",
+      "Write(/output/reviewed-cells*.json)"
     ]
   }
 }
@@ -141,7 +144,8 @@ Claude Codeでは，このリポジトリの [.claude/settings.json](../.claude/
 - **認証情報**: `Read` の拒否は，同じパスへの書き込みも止める．AIが認証鍵を読むことも，鍵の内容をそのパスに書くこともできない．鍵の内容を別のファイル（文書やコード）に書くことまでは，パスの規則では止められない．
 - **`--header`・`--follow-id`**: これらを含むコマンドをBashとPowerShellで拒否する．Claude Codeで，無害な `Write-Output "probe --header"` も拒否されることを確認した．
 - **直接取得**: コマンド行に `gspread` または `googleapis.com` を含む実行（`python -c "import gspread…"`，`curl https://sheets.googleapis.com/…` など）をBashとPowerShellで拒否する．
-- **承認データ**: `output/reviewed-cells*.json` をAIのファイルツールが編集できないようにする．人が確認画面から保存するのは影響を受けない．
+- **`review-output`**: 非既定のJSONの中身を並べるコマンドなので，AIが実行できないようにする．
+- **承認データ**: `output/reviewed-cells*.json` をAIのファイルツールが編集・新規作成できないようにする．人が確認画面から保存するのは影響を受けない．
 - **限界**: 拒否規則が見るのは，コマンド行の文字列と，組み込みのファイルツールの対象パスである．書き方を変えた実行や，それ以外の経路には効かない場合がある．ユーザーのホーム以外の場所に鍵を置く場合は，その場所をReadの拒否に追加する．
 - **他のツール**: Codex・Antigravityなどには，このリポジトリから配布できる同等の設定がない．各ツールの権限機能を確認する．
 - **確実に防ぐには**: AIの実行環境と鍵を，別のOSアカウントやコンテナに分ける．この設定は，うっかりの実行を減らす補強である．

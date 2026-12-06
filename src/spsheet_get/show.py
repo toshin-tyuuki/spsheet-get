@@ -152,7 +152,8 @@ def main(argv=None, prog=None) -> int:
         return 2
     chosen = [by_name[name] for name in dict.fromkeys(args.sheet)]
     if args.json:
-        print("".join(compact.dumps(sheet, depth=4) for sheet in chosen), end="")
+        body = ",\n".join(compact.dumps(sheet, depth=4).rstrip("\n") for sheet in chosen)
+        print(body if len(chosen) == 1 else f"[\n{body}\n]")  # one sheet: an object; several: an array
     else:
         print("\n\n".join(render_sheet(sheet) for sheet in chosen))
     return 0

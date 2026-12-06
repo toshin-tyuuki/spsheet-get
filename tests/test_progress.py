@@ -1,7 +1,7 @@
 import io
 import unittest
 
-from spsheet_get.progress import Progress, format_seconds
+from spsheet_get.progress import Progress, display_width, format_seconds
 
 
 class FakeStream(io.StringIO):
@@ -80,6 +80,21 @@ class TerminalTest(unittest.TestCase):
         progress.sheet(0, "a\nb\x1b[31m")
         self.assertNotIn("\x1b", stream.getvalue())
         self.assertNotIn("\nb", stream.getvalue())
+        progress.close(False)
+
+
+class WidthTest(unittest.TestCase):
+    def test_full_width_characters_count_two_columns_when_the_line_is_cleared(self):
+        stream = FakeStream(tty=True)
+        progress = Progress(stream)
+        progress.begin([1, 1])
+        progress.sheet(0, "あいうえおかきくけこ")
+        wide = progress.shown
+        progress.sheet(1, "a")
+        redrawn = stream.getvalue().rsplit("\r", 1)[1]
+        self.assertGreater(wide, display_width(redrawn.rstrip()))
+        self.assertEqual(wide, display_width(redrawn))  # padded to the earlier width, in terminal columns
+        self.assertEqual(display_width("経過あ1"), 7)
         progress.close(False)
 
 

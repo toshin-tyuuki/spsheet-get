@@ -45,10 +45,13 @@ uv run --locked --no-sync spsheet-get structure スプレッドシートID -o ou
 | `errors` | エラーの種別，件数 `count`，セル範囲 `ranges`．範囲が20を超える種別は，セル数の多い20範囲だけを `ranges` に残し，省いた個数を `ranges_omitted`，列ごとのセル数を `by_column` に示す．`count` は常に全体の件数． |
 | `data_validations`，`conditional_formats` | 規則の `type`，`values`，適用範囲 `ranges`．書式は `format`，グラデーションは `gradient` に入る．範囲はA1形式で，条件付き書式と名前付き範囲にはシート名が付く． |
 | `dependencies` | 静的に読めるシート間参照と `IMPORTRANGE` の参照先． |
+| `setting_dependencies` | 入力規則・条件付き書式の式が参照するシートと `IMPORTRANGE` の参照先． |
+| `named_ranges` | スプレッドシート単位の名前付き範囲．`name` と `range`（シート名付きのA1形式）． |
 | `dynamic_references` | `INDIRECT`・`OFFSET` などを使う動的参照． |
 | `formula_analysis_issues` | 解析できなかった式の位置と理由．異なる位置の式を，無理に同じグループへまとめない． |
 | `unfollowed_import_ids`，`failed_imports` | 参照が見つかったが取得しなかったID，取得に失敗した参照先． |
 | `headers` | `--header` で追加した見出し． |
+| `reviewed_cells` | `--reviewed-cells` で取り込んだ，人が承認したセルの値．最上位に入る． |
 
 `ARRAYFORMULA` などが計算結果を展開する範囲は示さない．複雑な式や，文字列で組み立てられる参照先は，自動では確定できない．未対応の構文がすべて検出されるとは限らない．欠落や不整合の判定は，この出力と業務上の構造を照合して行う．`format_version` がない古い出力も，`review-output`，`check`，`show` で読める．
 
@@ -61,7 +64,7 @@ uv run --locked --no-sync spsheet-get show output/structure.json
 uv run --locked --no-sync spsheet-get show output/structure.json --sheet "シート名"
 ```
 
-1つ目は `overview` を表にして示す．2つ目は，指定したシートの数式（`範囲 ×件数  数式` の1行ずつ），参照先，エラー，入力規則，条件付き書式をテキストで示す．`--sheet` は繰り返し指定でき，`--json` でJSONとしても出せる．`show` は既定出力だけを表示する．見出しや承認済みセルを含むファイルは，人が示したものを直接読む．
+1つ目は `overview` を表にして示す．2つ目は，指定したシートの数式（`範囲 ×件数  数式` の1行ずつ），参照先，エラー，入力規則，条件付き書式をテキストで示す．`--sheet` は繰り返し指定でき，`--json` でJSONとしても出せる（1シートは1つのオブジェクト，複数シートは配列）．`show` は既定出力だけを表示する．見出しや承認済みセルを含むファイルは，人が示したものを直接読む．
 
 ## check
 
@@ -83,7 +86,7 @@ uv run --locked --no-sync spsheet-get review-cells --id スプレッドシート
 AIは起動時の引数で提案を渡せる．提案は入力欄，ボタン，保存ダイアログの初期値になる．
 
 - `--id`: スプレッドシートのIDまたはURL．指定すると，画面が起動時に自動で読み込み，最初の提案範囲を表示する．
-- `--suggest`: 見てほしい範囲（`'シート名'!A1:D10`）．200セル以下で，12個まで繰り返し指定できる．「AIからの提案」のボタンになり，表示中はオレンジの破線で示される．
+- `--suggest`: 見てほしい範囲（`'シート名'!A1:D10`）．200セル以下で，12個まで繰り返し指定できる．「AIの提案」のボタンになり，表示中はオレンジの破線で示される．
 - `--reason`: 人に見せる理由．200文字まで．
 - `--save-as`: 保存ダイアログの既定の場所と名前．親フォルダが既にあるときだけ使われ，既存のファイルは上書きされない．保存後に表示するコマンドへ入る文字列なので，使える文字は，文字・数字・空白と `. - _ / \ : ~` だけである．
 

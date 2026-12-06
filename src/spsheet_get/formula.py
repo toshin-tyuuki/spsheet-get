@@ -20,7 +20,8 @@ MAX_FORMULA_CHARS = 10_000
 # can rescan the rest of the formula and the total cost grows quadratically.
 _MAX_SHEET_NAME_CHARS = 100
 _QUOTED_NAME = rf"(?:[^']|''){{1,{_MAX_SHEET_NAME_CHARS}}}"
-_PLAIN_NAME = rf"[^\s'!()+*/=,<>&]{{1,{_MAX_SHEET_NAME_CHARS}}}"
+# Unquoted names cannot contain operators or separators; such names need '...'.
+_PLAIN_NAME = rf"[^\s'!()+*/=,<>&\-^%:;{{}}\[\]\"$\x00]{{1,{_MAX_SHEET_NAME_CHARS}}}"
 
 _STRING_RE = re.compile(r'"(?:""|[^"\"])*"')
 _ERROR_RE = re.compile(

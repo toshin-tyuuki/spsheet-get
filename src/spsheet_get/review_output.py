@@ -53,6 +53,9 @@ KNOWN_ITEM_KEYS = {
     "formula_analysis_issues": {"cell", "unparsed", "warnings"},
     "setting_dependencies": {"location", "dependencies"},
 }
+KNOWN_NAMED_RANGE_KEYS = {"name", "range"}
+# Sections of a sheet that must be lists (the first group is checked item by item through KNOWN_ITEM_KEYS).
+LIST_SECTIONS = ("data_validations", "conditional_formats", "dynamic_references")
 KNOWN_OVERVIEW_KEYS = {"sheet", "rows", "cols", "formula_groups", "formula_cells", "error_cells",
                        "refers_to", "imports", "dynamic_cells", "unparsed_cells"}
 ENUM_LIKE = re.compile(r"^[A-Z][A-Z0-9_]*$")
@@ -92,6 +95,17 @@ class Report:
     def note_unknown(self, label: str) -> None:
         if label not in self.unknown:
             self.unknown.append(label)
+
+
+def _list(report: Report, container: dict, key: str) -> list:
+    """container[key] as a list; a value of any other type is reported, not skipped."""
+    value = container.get(key)
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        report.note_unknown(f"{key} がリストではない")
+        return []
+    return value
 
 
 def flags_for(text: str) -> list[str]:
@@ -161,14 +175,18 @@ def _where(sheet_title: str, ranges) -> str:
 def collect(document) -> Report:
     if not isinstance(document, dict) or not isinstance(document.get("spreadsheets"), list):
         raise ValueError("構造出力のJSONではない")
+    version_known = document.get("format_version", compact.FORMAT_VERSION) == compact.FORMAT_VERSION
     document = compact.to_v2(document)  # an output written before format v2 is read through the same path
     report = Report(extracted_at=document.get("extracted_at_utc") if isinstance(document.get("extracted_at_utc"), str) else None)
+    if not version_known:
+        report.note_unknown("format_version の値")
     for key in document:
         if key not in KNOWN_TOP:
             report.note_unknown(f"最上位の項目 {key}")
 
     for spreadsheet in document["spreadsheets"]:
         if not isinstance(spreadsheet, dict):
+            report.note_unknown("スプレッドシートの要素が辞書ではない")
             continue
         report.spreadsheets += 1
         for key in spreadsheet:
@@ -176,29 +194,40 @@ def collect(document) -> Report:
                 report.note_unknown(f"スプレッドシート内の項目 {key}")
         report.add("id", spreadsheet.get("spreadsheet_id"), "対象")
         report.add("title", spreadsheet.get("title"))
-        for named in spreadsheet.get("named_ranges", []) or []:
+        for named in _list(report, spreadsheet, "named_ranges"):
             if isinstance(named, dict):
+                for key in named.keys() - KNOWN_NAMED_RANGE_KEYS:
+                    report.note_unknown(f"名前付き範囲の項目 {key}")
                 report.add("named_range", named.get("name"))
-        for item in spreadsheet.get("overview", []) or []:
+            else:
+                report.note_unknown("named_ranges の要素が辞書ではない")
+        for item in _list(report, spreadsheet, "overview"):
             if isinstance(item, dict):
                 for key in item.keys() - KNOWN_OVERVIEW_KEYS:
                     report.note_unknown(f"overview の項目 {key}")
                 report.add("sheet", item.get("sheet"), "概要")
-                for name in item.get("refers_to", []) or []:
+                for name in _list(report, item, "refers_to"):
                     report.add("sheet", name, "概要")
-        for header in spreadsheet.get("headers", []) or []:
+            else:
+                report.note_unknown("overview の要素が辞書ではない")
+        for header in _list(report, spreadsheet, "headers"):
             if isinstance(header, dict):
                 report.add("header", header.get("value"), f"{header.get('sheet')}!{header.get('cell')}")
 
-        for sheet in spreadsheet.get("sheets", []) or []:
+        for sheet in _list(report, spreadsheet, "sheets"):
             if not isinstance(sheet, dict):
+                report.note_unknown("sheets の要素が辞書ではない")
                 continue
             report.sheets += 1
             for key in sheet:
                 if key not in KNOWN_SHEET:
                     report.note_unknown(f"シート内の項目 {key}")
+            for section in LIST_SECTIONS:
+                _list(report, sheet, section)
             for section, allowed in KNOWN_ITEM_KEYS.items():
-                for item in sheet.get(section) or []:
+                for item in _list(report, sheet, section):
+                    if not isinstance(item, dict):
+                        report.note_unknown(f"シートの {section} の要素が辞書ではない")
                     for key in (item.keys() - allowed if isinstance(item, dict) else ()):
                         report.note_unknown(f"シートの {section} の項目 {key}")
             title = sheet.get("name") if isinstance(sheet.get("name"), str) else ""
@@ -277,10 +306,11 @@ def render(report: Report, limit: int = 40, show_all: bool = False, source: str 
             if found:
                 flagged.append((label, text, found, entry))
     for item in report.reviewed:
-        shown = str(item.get("display_value", ""))
-        found = flags_for(shown)
-        if found:
-            flagged.append(("承認済みセル値", shown, found, Entry(1, [f"{item.get('sheet')}!{item.get('cell')}"])))
+        # The saved value and its display text can differ (number formats), so both are checked.
+        for shown in dict.fromkeys(str(item.get(key, "")) for key in ("display_value", "value")):
+            found = flags_for(shown)
+            if found:
+                flagged.append(("承認済みセル値", shown, found, Entry(1, [f"{item.get('sheet')}!{item.get('cell')}"])))
 
     lines.append("--- 区分ごとの件数 ---")
     for key, label in CATEGORIES:

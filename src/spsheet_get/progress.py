@@ -13,6 +13,7 @@ from __future__ import annotations
 import sys
 import threading
 import time
+import unicodedata
 
 BAR_WIDTH = 24
 NAME_WIDTH = 24
@@ -22,6 +23,11 @@ TICK_SECONDS = 1.0
 def format_seconds(seconds: float) -> str:
     seconds = int(seconds)
     return f"{seconds}秒" if seconds < 60 else f"{seconds // 60}分{seconds % 60:02d}秒"
+
+
+def display_width(text: str) -> int:
+    """Terminal columns: full-width characters take two."""
+    return sum(2 if unicodedata.east_asian_width(char) in "WF" else 1 for char in text)
 
 
 class Progress:
@@ -54,10 +60,11 @@ class Progress:
 
     def begin(self, rows: list[int]) -> None:
         """A spreadsheet with these row counts (one per sheet) is about to be read."""
-        self.rows = [max(1, int(r)) for r in rows]
-        self.sheets_total += len(self.rows)
-        self.index, self.done_rows, self.name, self.rate = 0, 0, "", None
-        self.phase_started = time.monotonic()
+        with self.lock:  # the ticker may be drawing the previous spreadsheet
+            self.rows = [max(1, int(r)) for r in rows]
+            self.sheets_total += len(self.rows)
+            self.index, self.done_rows, self.name, self.rate = 0, 0, "", None
+            self.phase_started = time.monotonic()
         if not self.tty:
             self._write(f"取得開始: シート {len(self.rows)} 枚\n")
         elif self.ticker is None:
@@ -91,8 +98,9 @@ class Progress:
         name = "".join(c if c.isprintable() else " " for c in self.name)[:NAME_WIDTH]
         line = (f"[{'#' * filled}{'-' * (BAR_WIDTH - filled)}] {share:4.0%}  {self.index + 1}/{len(self.rows)}枚"
                 f"  経過{format_seconds(time.monotonic() - self.started)}{left}  {name}")
-        self._write("\r" + line.ljust(self.shown))
-        self.shown = len(line)
+        width = display_width(line)
+        self._write("\r" + line + " " * max(0, self.shown - width))
+        self.shown = width
 
     def close(self, ok: bool) -> None:
         """Clear the line; after a success, print one summary line."""

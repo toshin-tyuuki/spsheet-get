@@ -71,6 +71,28 @@ class CheckTest(unittest.TestCase):
                 self.assertIn("知らない項目", out)
                 self.assertNotIn("山田", out)
 
+    def test_wrongly_typed_containers_and_unknown_values_are_not_default(self):
+        def edited(change):
+            document = copy.deepcopy(self.document)
+            change(document)
+            return document
+
+        cases = {
+            "spreadsheet is not an object": edited(lambda d: d.__setitem__("spreadsheets", ["山田"])),
+            "sheets is not a list": edited(lambda d: d["spreadsheets"][0].__setitem__("sheets", "山田")),
+            "sheet is not an object": edited(lambda d: d["spreadsheets"][0]["sheets"].append("山田")),
+            "named range has an extra key": edited(lambda d: d["spreadsheets"][0].__setitem__("named_ranges", [{"name": "n", "range": {}, "extra": "山田"}])),
+            "named range is not an object": edited(lambda d: d["spreadsheets"][0].__setitem__("named_ranges", ["山田"])),
+            "item section is a string": edited(lambda d: d["spreadsheets"][0]["sheets"][0].__setitem__("formulas", "山田")),
+            "unknown format version": edited(lambda d: d.__setitem__("format_version", 99)),
+        }
+        for name, document in cases.items():
+            with self.subTest(name=name):
+                code, out, err = run_check(document)
+                self.assertEqual((code, err), (1, ""))
+                self.assertIn("知らない項目", out)
+                self.assertNotIn("山田", out)
+
     def test_output_never_contains_content_or_unknown_key_names(self):
         document = copy.deepcopy(self.document)
         document["山田の秘密キー"] = "値"

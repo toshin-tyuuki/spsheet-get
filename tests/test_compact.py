@@ -85,6 +85,19 @@ class GridRangeTest(unittest.TestCase):
         self.assertIsNone(self.a1(startRowIndex=-1, endRowIndex=2, startColumnIndex=0, endColumnIndex=1))
         self.assertIsNone(compact.grid_range_a1("A1", self.titles))
 
+    def test_empty_ranges_are_not_widened_to_a_whole_column_or_row(self):
+        self.assertIsNone(self.a1(startRowIndex=0, endRowIndex=0, startColumnIndex=0, endColumnIndex=1))
+        self.assertIsNone(self.a1(startRowIndex=2, endRowIndex=2, startColumnIndex=0, endColumnIndex=1))
+        self.assertIsNone(self.a1(startRowIndex=0, endRowIndex=1, startColumnIndex=3, endColumnIndex=3))
+        self.assertIsNone(self.a1(startColumnIndex=0, endColumnIndex=0))
+
+    def test_open_ends_that_a1_notation_cannot_write_are_left_as_they_are(self):
+        self.assertIsNone(self.a1(startRowIndex=1))
+        self.assertIsNone(self.a1(startColumnIndex=1))
+        self.assertIsNone(self.a1(startRowIndex=1, startColumnIndex=1))
+        self.assertIsNone(self.a1(startRowIndex=1, endRowIndex=5, startColumnIndex=1))
+        self.assertEqual(self.a1(startRowIndex=1, startColumnIndex=1, endColumnIndex=3), "'表'!B2:C")
+
 
 class ErrorRangesTest(unittest.TestCase):
     def test_scattered_ranges_keep_the_widest_and_summarise_the_rest(self):

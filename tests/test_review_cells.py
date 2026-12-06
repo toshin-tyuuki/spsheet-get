@@ -580,6 +580,25 @@ class ScreenTest(unittest.TestCase):
             self.app.on_close()
         self.assertEqual(self.app.unsaved_at_close, 1)
 
+    def test_the_saved_file_is_what_was_confirmed_even_if_a_background_load_changes_the_store(self):
+        self.load()
+        self.click(1, 1)
+        self.click(2, 1)
+
+        def change_the_store_while_the_dialog_is_open(candidates):
+            self.app.store.set_selected([("名簿", 2, 1)], False)  # what a finished background load can do
+            return True
+
+        with tempfile.TemporaryDirectory() as directory:
+            destination = str(Path(directory) / "r.json")
+            with mock.patch.object(CellReview, "confirm_values", side_effect=change_the_store_while_the_dialog_is_open), \
+                 mock.patch.object(CellReview, "choose_destination", return_value=destination), \
+                 mock.patch.object(rc, "CommandDialog"):
+                self.app.save()
+            saved = json.loads(Path(destination).read_text(encoding="utf-8"))
+        self.assertEqual([c["cell"] for c in saved["cells"]], ["A1", "A2"])  # A2 was still chosen when it was confirmed
+        self.assertEqual(self.app.saves, [(SID, frozenset({("名簿", 1, 1), ("名簿", 2, 1)}))])
+
     def test_declining_the_final_confirmation_writes_nothing(self):
         self.load()
         self.click(1, 1)

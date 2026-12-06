@@ -63,16 +63,22 @@ def grid_range_a1(grid_range, titles: dict) -> str | None:
     if any(value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 0) for value in values):
         return None
     row0, row1, col0, col1 = values
+    # A GridRange is half-open: an end at or before the start is empty, not "to the end".
+    if (row1 is not None and row1 <= (row0 or 0)) or (col1 is not None and col1 <= (col0 or 0)):
+        return None
     rows_open = (row0 or 0) == 0 and row1 is None
     cols_open = (col0 or 0) == 0 and col1 is None
     if rows_open and cols_open:
         return name
+    # Open-ended forms A1 notation cannot write ("2:", "B:", "B2:", "B2:5") are left as the raw GridRange.
     if rows_open:
-        return f"{name}!{_column_letters((col0 or 0) + 1)}:{_column_letters(col1) if col1 else ''}"
+        return f"{name}!{_column_letters((col0 or 0) + 1)}:{_column_letters(col1)}" if col1 else None
     if cols_open:
-        return f"{name}!{(row0 or 0) + 1}:{row1 if row1 else ''}"
+        return f"{name}!{(row0 or 0) + 1}:{row1}" if row1 else None
+    if col1 is None:
+        return None
     start = f"{_column_letters((col0 or 0) + 1)}{(row0 or 0) + 1}"
-    end = f"{_column_letters(col1) if col1 else ''}{row1 if row1 else ''}"
+    end = f"{_column_letters(col1)}{row1 if row1 else ''}"
     return f"{name}!{start}" if end == start else f"{name}!{start}:{end}"
 
 

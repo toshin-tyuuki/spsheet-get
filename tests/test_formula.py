@@ -87,6 +87,27 @@ class FormulaParserTest(unittest.TestCase):
         self.assertFalse(deps["unparsed"])
 
 
+class UnquotedSheetNameTest(unittest.TestCase):
+    def test_operators_and_separators_before_an_unquoted_name_are_not_part_of_it(self):
+        for text, expected in (
+            ("=A1-Sheet2!B1", ["Sheet2"]),
+            ("=A1^Sheet2!B1", ["Sheet2"]),
+            ("={Sheet2!A1;Sheet3!B2}", ["Sheet2", "Sheet3"]),
+            ("=SUM(Sheet2!A1:Sheet3!B2)", ["Sheet2", "Sheet3"]),
+        ):
+            with self.subTest(text=text):
+                deps = formula.dependencies(text)
+                self.assertEqual(deps["sheets"], expected)
+                self.assertFalse(deps["unparsed"])
+
+    def test_cells_next_to_an_operator_are_normalized_and_grouped(self):
+        self.assertEqual(formula.normalize_formula("=A1-Sheet2!B1", 1, 1), "=R[0]C[0]-Sheet2!R[0]C[1]")
+        self.assertEqual(
+            formula.normalize_formula("=A1-Sheet2!B1", 1, 1),
+            formula.normalize_formula("=A2-Sheet2!B2", 2, 1),
+        )
+
+
 class FormulaLimitsTest(unittest.TestCase):
     def test_formula_over_the_length_cap_is_unparsed_not_dependency_free(self):
         limit = formula.MAX_FORMULA_CHARS

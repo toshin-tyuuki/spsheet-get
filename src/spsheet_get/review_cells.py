@@ -1488,13 +1488,17 @@ class CellReview:
         if self.store.spreadsheet_id is None or not self.store.count:
             self.status.set("保存するセルを選択してください")
             return
+        # The dialogs below keep the event loop running, so a background load can change the store meanwhile.
+        # Everything saved and recorded comes from this snapshot: exactly what the person confirmed.
+        spreadsheet_id = self.store.spreadsheet_id
+        selected_keys = self.store.selected_keys()
         candidates = self.store.selected_candidates()
         if not self.confirm_values(candidates):
             return
         destination = self.choose_destination()
         if not destination:
             return
-        payload = self.store.payload()
+        payload = approved_payload(spreadsheet_id, candidates, [True] * len(candidates))
         try:
             write_payload(destination, payload)
         except FileExistsError:
@@ -1503,11 +1507,11 @@ class CellReview:
         except OSError as exc:
             self.status.set(f"保存に失敗しました（{type(exc).__name__}）")
             return
-        self.saved_keys = self.store.selected_keys()
-        self.saves.append((self.store.spreadsheet_id, frozenset(key for key, _masked in self.saved_keys)))
+        self.saved_keys = selected_keys
+        self.saves.append((spreadsheet_id, frozenset(key for key, _masked in selected_keys)))
         saved = Path(destination)
         self.status.set(f"承認した {len(payload['cells'])} 件を保存しました: {saved}")
-        CommandDialog(self.root, saved, len(payload["cells"]), follow_up_command(self.store.spreadsheet_id, saved))
+        CommandDialog(self.root, saved, len(payload["cells"]), follow_up_command(spreadsheet_id, saved))
 
     def on_close(self) -> None:
         if self.store.count and self.store.selected_keys() != self.saved_keys and not messagebox.askokcancel(
@@ -1542,6 +1546,8 @@ def outcome_report(suggestion: Suggestion, saves: list, unsaved: int) -> str:
 
 
 def main(argv=None, prog=None) -> None:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     parser = build_parser(prog)
     suggestion = suggestion_from_args(parser, parser.parse_args(argv))
     root = tk.Tk()

@@ -353,7 +353,7 @@ def build_parser(prog=None):
     parser.add_argument("--header", action="append", default=[], help="Explicit A1 header range, for the root spreadsheet only")
     parser.add_argument("--follow-id", action="append", default=[], help="Explicitly authorize following this IMPORTRANGE ID (repeatable)")
     parser.add_argument("--chunk-rows", type=int, help="Always read this many rows per API request; default is one request per sheet with fallback to 500-row chunks")
-    parser.add_argument("--include-setting-values", action="store_true", help="Include literal input/format rule values")
+    parser.add_argument("--include-setting-values", action="store_true", help="Kept for compatibility; rule values are always included")
     parser.add_argument("--mask-ids", action="store_true", help="Mask spreadsheet IDs in output")
     parser.add_argument("--reviewed-cells", help="Merge a human-reviewed cell JSON file; does not fetch these cells")
     return parser
@@ -374,7 +374,10 @@ def main(argv=None, prog=None):
             output_path.parent.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             parser.error(f"cannot create the output folder ({type(exc).__name__}): {output_path.parent}")
-    reviewed_cells = load_reviewed_cells(Path(args.reviewed_cells), args.spreadsheet_id) if args.reviewed_cells else None
+    try:
+        reviewed_cells = load_reviewed_cells(Path(args.reviewed_cells), args.spreadsheet_id) if args.reviewed_cells else None
+    except ValueError as exc:  # the messages are fixed text: no file content or cell value
+        parser.error(f"--reviewed-cells: {exc}")
     client = gspread.service_account(scopes=[READONLY])
     pending = deque([args.spreadsheet_id])
     allowed = set(args.follow_id)

@@ -1,4 +1,4 @@
-"""Single entry point: ``spsheet-get structure | review-cells | review-output``."""
+"""Single entry point: ``spsheet-get structure | review-cells | review-output | show | check``."""
 
 import sys
 

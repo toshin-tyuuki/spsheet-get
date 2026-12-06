@@ -122,6 +122,16 @@ class CollectTest(unittest.TestCase):
         self.assertIn("うち仮名 1 件", text)
         self.assertIn("名簿!B2  number  85", text)
 
+    def test_a_reviewed_value_is_flagged_even_when_only_the_saved_value_looks_personal(self):
+        document = real_structure_output()
+        document["reviewed_cells"] = [
+            {"sheet": "名簿", "cell": "A2", "source": "input", "value_type": "number", "value": 12345678, "display_value": "12,345,678"},
+            {"sheet": "名簿", "cell": "A3", "source": "input", "value_type": "string", "value": "taro@example.com", "display_value": ""},
+        ]
+        text = ro.render(ro.collect(document))
+        self.assertIn('⚠ [承認済みセル値] "12345678"  （長い数字列）', text)
+        self.assertIn('⚠ [承認済みセル値] "taro@example.com"  （メール）', text)
+
     def test_unknown_fields_are_reported_rather_than_silently_ignored(self):
         document = real_structure_output()
         document["new_top_level"] = {"secret": "x"}
