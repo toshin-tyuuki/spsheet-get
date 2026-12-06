@@ -122,6 +122,10 @@ Claude Codeでは，このリポジトリの [.claude/settings.json](../.claude/
       "Bash(*--follow-id*)",
       "PowerShell(*--header*)",
       "PowerShell(*--follow-id*)",
+      "Bash(*gspread*)",
+      "Bash(*googleapis.com*)",
+      "PowerShell(*gspread*)",
+      "PowerShell(*googleapis.com*)",
       "Read(~/.config/gspread/**)",
       "Read(~/AppData/Roaming/gspread/**)",
       "Read(**/service_account*.json)",
@@ -138,6 +142,7 @@ Claude Codeでは，このリポジトリの [.claude/settings.json](../.claude/
 
 - **認証情報**: `Read` の拒否は，同じパスへの書き込みも止める．AIが認証鍵を読むことも，鍵の内容をそのパスに書くこともできない．鍵の内容を別のファイル（文書やコード）に書くことまでは，パスの規則では止められない．
 - **`--header`・`--follow-id`**: これらを含むコマンドをBashとPowerShellで拒否する．実際にClaude Codeで，無害な `Write-Output "probe --header"` が拒否されることを確認した．
+- **直接取得**: コマンド行に `gspread` または `googleapis.com` を含む実行（`python -c "import gspread…"`，`curl https://sheets.googleapis.com/…` など）をBashとPowerShellで拒否する．スクリプトファイルに書いて実行する方法は止められない．
 - **承認データ**: `output/reviewed-cells*.json` をAIのファイルツールが編集できないようにする．人が確認画面から保存するのは影響を受けない．
 - **限界**: Bashの拒否規則は，コマンドの書き方に依存する．`sh -c '…'` や別名経由の実行は止められない場合がある．ReadとEditの拒否規則は，組み込みのファイルツールと一部のコマンドにだけ効き，完全な遮断ではない．ユーザーのホーム以外の場所に鍵を置く場合は，その場所をReadの拒否に追加する．
 - **他のツール**: Codex・Antigravityなどには，このリポジトリから配布できる同等の設定がない．各ツールの権限機能を確認する．
