@@ -108,6 +108,14 @@ def _list(report: Report, container: dict, key: str) -> list:
     return value
 
 
+def _add_text(report: Report, category: str, container: dict, key: str, where: str = "") -> None:
+    """container[key] as a listed text; a value that is neither absent nor a string is reported, not skipped."""
+    value = container.get(key)
+    if value is not None and not isinstance(value, str):
+        report.note_unknown(f"{key} が文字列ではない")
+    report.add(category, value, where)
+
+
 def flags_for(text: str) -> list[str]:
     return [name for name, pattern in FLAGS if pattern.search(text)]
 
@@ -192,8 +200,8 @@ def collect(document) -> Report:
         for key in spreadsheet:
             if key not in KNOWN_SPREADSHEET:
                 report.note_unknown(f"スプレッドシート内の項目 {key}")
-        report.add("id", spreadsheet.get("spreadsheet_id"), "対象")
-        report.add("title", spreadsheet.get("title"))
+        _add_text(report, "id", spreadsheet, "spreadsheet_id", "対象")
+        _add_text(report, "title", spreadsheet, "title")
         for named in _list(report, spreadsheet, "named_ranges"):
             if isinstance(named, dict):
                 for key in named.keys() - KNOWN_NAMED_RANGE_KEYS:
@@ -230,11 +238,11 @@ def collect(document) -> Report:
                         report.note_unknown(f"シートの {section} の要素が辞書ではない")
                     for key in (item.keys() - allowed if isinstance(item, dict) else ()):
                         report.note_unknown(f"シートの {section} の項目 {key}")
+            _add_text(report, "sheet", sheet, "name")
             title = sheet.get("name") if isinstance(sheet.get("name"), str) else ""
-            report.add("sheet", title)
             _add_rule_text(report, "other", sheet.get("extra_properties"), f"{title} のシート設定")
 
-            for item in sheet.get("formulas", []) or []:
+            for item in _list(report, sheet, "formulas"):
                 if not isinstance(item, dict) or not isinstance(item.get("formula"), str):
                     continue
                 report.formulas += 1
@@ -245,33 +253,33 @@ def collect(document) -> Report:
                 if formula_tools.has_unterminated_literal(item["formula"]):
                     report.add("unparsed", item["formula"], where, count)
 
-            for item in sheet.get("dependencies", []) or []:
+            for item in _list(report, sheet, "dependencies"):
                 reference = item.get("reference") if isinstance(item, dict) else None
                 if isinstance(reference, str):
                     report.add("sheet", reference, f"{title} の参照")
                 elif isinstance(reference, dict):
                     report.add("id", reference.get("spreadsheet_id"), f"{title} の参照")
-            for item in sheet.get("setting_dependencies", []) or []:
+            for item in _list(report, sheet, "setting_dependencies"):
                 dependencies = item.get("dependencies") if isinstance(item, dict) else None
                 if isinstance(dependencies, dict):
-                    for name in dependencies.get("sheets", []) or []:
+                    for name in _list(report, dependencies, "sheets"):
                         report.add("sheet", name, f"{title} の入力規則・書式")
-                    for imported in dependencies.get("imports", []) or []:
+                    for imported in _list(report, dependencies, "imports"):
                         if isinstance(imported, dict):
                             report.add("id", imported.get("spreadsheet_id"), f"{title} の入力規則・書式")
 
-            for item in sheet.get("data_validations", []) or []:
+            for item in _list(report, sheet, "data_validations"):
                 if isinstance(item, dict):
                     _add_setting_text(report, "validation", item, _where(title, item.get("ranges")))
-            for index, rule in enumerate(sheet.get("conditional_formats", []) or [], 1):
+            for index, rule in enumerate(_list(report, sheet, "conditional_formats"), 1):
                 _add_setting_text(report, "format", rule, f"{title} の条件付き書式 #{index}")
 
-    for value in document.get("unfollowed_import_ids", []) or []:
+    for value in _list(report, document, "unfollowed_import_ids"):
         report.add("id", value, "たどっていない参照先")
-    for item in document.get("failed_imports", []) or []:
+    for item in _list(report, document, "failed_imports"):
         if isinstance(item, dict):
             report.add("id", item.get("spreadsheet_id"), "取得に失敗した参照先")
-    for item in document.get("reviewed_cells", []) or []:
+    for item in _list(report, document, "reviewed_cells"):
         if isinstance(item, dict):
             report.reviewed.append(item)
     return report

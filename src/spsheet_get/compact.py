@@ -220,25 +220,29 @@ def _total(items, key: str) -> int:
 
 def overview_item(sheet: dict) -> dict:
     """One line about a v2 sheet: size, how many formulas and errors, and what it refers to."""
-    formulas = sheet.get("formulas") or []
+    def listed(key):  # a value that is not a list counts as empty; review_output reports it as unknown
+        value = sheet.get(key)
+        return value if isinstance(value, list) else []
+
+    formulas = listed("formulas")
     item = {"sheet": sheet.get("name")}
     for key in ("rows", "cols"):
         if key in sheet:
             item[key] = sheet[key]
     item["formula_groups"] = len(formulas)
     item["formula_cells"] = _total(formulas, "count")
-    item["error_cells"] = _total(sheet.get("errors") or [], "count")
-    references = [dep.get("reference") for dep in sheet.get("dependencies") or [] if isinstance(dep, dict)]
+    item["error_cells"] = _total(listed("errors"), "count")
+    references = [dep.get("reference") for dep in listed("dependencies") if isinstance(dep, dict)]
     refers_to = list(dict.fromkeys(ref for ref in references if isinstance(ref, str)))
     if refers_to:
         item["refers_to"] = refers_to
     imports = sum(isinstance(ref, dict) for ref in references)
     if imports:
         item["imports"] = imports
-    if sheet.get("dynamic_references"):
-        item["dynamic_cells"] = len(sheet["dynamic_references"])
-    if sheet.get("formula_analysis_issues"):
-        item["unparsed_cells"] = len(sheet["formula_analysis_issues"])
+    if listed("dynamic_references"):
+        item["dynamic_cells"] = len(listed("dynamic_references"))
+    if listed("formula_analysis_issues"):
+        item["unparsed_cells"] = len(listed("formula_analysis_issues"))
     return item
 
 

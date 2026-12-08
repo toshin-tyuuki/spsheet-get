@@ -13,6 +13,7 @@ import json
 import math
 import queue
 import re
+import sys
 import threading
 import tkinter as tk
 import tkinter.font as tkfont

@@ -153,6 +153,37 @@ class CollectTest(unittest.TestCase):
             {"rule": {"condition": {"type": "CUSTOM_FORMULA", "values": [{"userEnteredValue": '=A1="サンプル次郎"'}]}}, "ranges": ["A1"]})
         self.assertIn("サンプル次郎", ro.collect(document).entries["validation"])
 
+    def test_a_value_of_the_wrong_type_is_reported_and_never_crashes(self):
+        def broken(path, value):
+            document = real_structure_output()
+            target = document
+            for step in path[:-1]:
+                target = target[step]
+            target[path[-1]] = value
+            return document
+
+        sheet = ("spreadsheets", 0, "sheets", 0)
+        cases = [
+            (("unfollowed_import_ids",), "x"), (("failed_imports",), 5), (("reviewed_cells",), 5),
+            ((*sheet, "formulas"), 5), ((*sheet, "dependencies"), 5), ((*sheet, "setting_dependencies"), 5),
+            ((*sheet, "data_validations"), 5), ((*sheet, "conditional_formats"), "x"),
+            (("spreadsheets", 0, "title"), {"a": 1}), (("spreadsheets", 0, "spreadsheet_id"), 5), ((*sheet, "name"), 5),
+        ]
+        for path, value in cases:
+            with self.subTest(path=path):
+                self.assertNotEqual(ro.collect(broken(path, value)).unknown, [])
+        nested = real_structure_output()
+        nested["spreadsheets"][0]["sheets"][0]["setting_dependencies"] = [{"dependencies": {"sheets": 5, "imports": "x"}}]
+        self.assertEqual(len(ro.collect(nested).unknown), 2)
+
+    def test_a_value_of_the_wrong_type_in_format_v1_is_reported_and_never_crashes(self):
+        for key in ("formulas", "errors", "dependencies", "dynamic_references", "formula_analysis_issues"):
+            document = real_structure_output()
+            document.pop("format_version", None)
+            document["spreadsheets"][0]["sheets"][0][key] = 5
+            with self.subTest(key=key):
+                ro.collect(document)
+
     def test_rejects_documents_that_are_not_structure_output(self):
         for document in ([], {}, {"spreadsheets": "x"}):
             with self.subTest(document=document), self.assertRaises(ValueError):

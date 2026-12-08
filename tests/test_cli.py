@@ -39,6 +39,13 @@ class DispatchTest(unittest.TestCase):
         for name in ("structure", "review-cells", "review-output", "show", "check"):
             self.assertIn(name, out)
 
+    def test_every_command_starts_and_prints_its_own_help(self):
+        for name in ("structure", "review-cells", "review-output", "show", "check"):
+            with self.subTest(command=name):
+                code, out, err = run_cli(name, "--help")
+                self.assertEqual((code, err), (0, ""))
+                self.assertIn("usage:", out)
+
     def test_review_output_is_reachable_through_the_entry_point(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "structure.json"

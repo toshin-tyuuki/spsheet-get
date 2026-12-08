@@ -163,6 +163,14 @@ class PureHelperTest(unittest.TestCase):
             with self.subTest(bad=bad), mock.patch("sys.stderr"), self.assertRaises(SystemExit):
                 rc.suggestion_from_args(parser, parser.parse_args(bad))
 
+    def test_main_opens_the_screen_and_prints_the_outcome_only_for_a_suggestion(self):
+        for argv, prints in (([], False), (["--reason", "確認"], True)):
+            with self.subTest(argv=argv), mock.patch.object(rc.tk, "Tk"), \
+                 mock.patch.object(rc, "CellReview", return_value=SimpleNamespace(saves=[], unsaved_at_close=0)), \
+                 contextlib.redirect_stdout(io.StringIO()) as out:
+                rc.main(argv, "x")
+            self.assertEqual("保存: なし" in out.getvalue(), prints)
+
     def test_the_report_to_the_ai_has_counts_only_and_says_when_nothing_was_saved(self):
         suggestion = rc.Suggestion(SID, (parse_range("'名簿'!A1:B2"), parse_range("'評価'!A1:A3")), "確認")
         report = rc.outcome_report(suggestion, [], 0)
